@@ -3,3 +3,6 @@ uvicorn==0.46.0
 
 # FastAPI TestClient in notebooks/api/notebook.ipynb
 httpx==0.28.1
+
+# tests/
+pytest==9.2.0
