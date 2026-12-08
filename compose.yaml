@@ -1,0 +1,12 @@
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rag_${FASTAPI_ENV:-development}"]
+      interval: 10s
+      retries: 5
+      start_period: 30s
+      timeout: 10s
+    environment:
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Variable not set}
+      - POSTGRES_DB=rag_${FASTAPI_ENV:-development}

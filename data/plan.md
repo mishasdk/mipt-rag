@@ -7,13 +7,30 @@
 ## 1. Цель и ключевые требования
 
 Модуль «Корпус и индексация» отвечает за:
-1. Загрузку документов из каталога (`Dataset A`, а затем `Dataset B`) и поштучно через API.
+1. Единовременную загрузку корпуса: пользователь один раз передаёт zip-архив через интерфейс. Сервис распаковывает его и индексирует все документы за один прогон.
 2. Извлечение текста (включая таблицы!), очистку и разбиение на фрагменты (чанки) с сохранением привязки к месту в оригинальном документе.
 3. Вычисление эмбеддингов и сохранение данных в `PostgreSQL` (`pgvector` + полнотекстовый индекс `tsvector`).
-4. CRUD-операции: создание/удаление корпуса, добавление/замена/удаление документа с автоматическим обновлением индекса.
+4. Операции с корпусом: создание из архива, просмотр документов и отчёта, удаление корпуса вместе с индексом. Поштучная дозагрузка, замена и удаление отдельных файлов не входят в сценарий.
 5. Изоляцию ошибок на уровне файла и выдачу отчёта об ошибках чтения/индексации.
 6. Гибридный поиск (векторный + полнотекстовый) строго в пределах выбранного `corpus_id`.
-7. **Главное правило хакатона**: переход с `Dataset A` на `Dataset B` после freeze выполняется **только через конфигурацию / переменные окружения**, без правки кода, моделей, промптов и порогов.
+7. **Главное правило хакатона**: переход с `Dataset A` на `Dataset B` после freeze выполняется **без правки кода, моделей, промптов и порогов**. Новый корпус — другой zip через тот же интерфейс (для автопроверки — тот же CLI с другим путём к архиву). Форматы, чанкинг и эмбеддинги остаются в конфигурации.
+
+### 1.1. Единовременная загрузка zip через интерфейс
+
+Пользователь не указывает каталог на диске и не загружает документы по одному. В интерфейсе одно действие: выбрать `.zip` и отправить его на сервер. Архив — это весь корпус.
+
+Что делает сервер за один запрос:
+
+1. Принимает архив (`multipart/form-data`, поле `file`). Всё, кроме `.zip`, отклоняет.
+2. Проверяет лимиты размера архива, распакованного объёма и числа файлов.
+3. Распаковывает во временный каталог. Запись с `..`, абсолютным путём или выходом за пределы каталога останавливает весь прогон (zip-slip), чанки не пишутся. Служебное (`__MACOSX`, `.DS_Store`, `~$...`) пропускается.
+4. Один раз индексирует распакованный каталог: каждый файл проходит `parse → clean → chunk → embed → запись в БД`. Ошибка одного файла не останавливает остальные.
+5. Сохраняет один отчёт (`ingestion_runs`) и возвращает его в интерфейс: сколько файлов проиндексировано и список ошибок с именем файла и причиной.
+6. Удаляет временный каталог.
+
+Повторная отправка архива в тот же корпус — снова один прогон, а не дополнение. Документы и чанки этого корпуса удаляются и строятся заново. После прогона индекс совпадает с последним zip и не содержит файлов из прошлого архива.
+
+`manifest.jsonl` по-прежнему необязателен: если он лежит в архиве, метаданные читаются из него; если нет — название берётся из текста документа или из имени файла.
 
 ### Что важно знать про реальные данные (`Dataset A`)
 По результатам анализа `mipt-rag/data/Dataset_A`:
@@ -29,9 +46,8 @@
 
 ```mermaid
 flowchart LR
-    subgraph inputs [Источники данных]
-        Dir["Каталог Dataset A / B"]
-        Upload["Загрузка файла через REST API"]
+    subgraph inputs [Источник данных]
+        Zip["Zip-архив через интерфейс"]
     end
 
     subgraph pipeline [Пайплайн индексации app/src/data]
@@ -53,8 +69,7 @@ flowchart LR
         RAG["Модуль Поиск и ответы (LLM)"]
     end
 
-    Dir --> Storage
-    Upload --> Storage
+    Zip --> Storage
     Cfg --> Storage
     Cfg --> Searcher
     Storage --> Parser --> Cleaner --> Chunker --> Embedder --> PG_Chunks
@@ -82,11 +97,11 @@ mipt-rag/
 │       ├── main.py                 # FastAPI app (подключает роутеры)
 │       ├── api/
 │       │   ├── health.py           # Уже есть; можно добавить проверку подключения к БД
-│       │   └── corpora.py          # REST API для корпусов, документов и статуса индексации
+│       │   └── corpora.py          # REST: один zip на корпус, список документов, отчёт индексации
 │       ├── data/
 │       │   ├── __init__.py
 │       │   ├── config.py           # Настройки через pydantic-settings (.env)
-│       │   ├── models.py           # Pydantic-схемы и dataclass'ы (контракты)
+│       │   ├── contracts.py        # Уже есть; публичные контракты модуля (источник истины)
 │       │   ├── db.py               # Подключение к PostgreSQL, пул, инициализация схемы
 │       │   ├── schema.sql          # DDL-скрипт создания таблиц и индексов
 │       │   ├── parsers.py          # Парсеры .docx (с таблицами!), .pdf, .txt, .md
@@ -96,7 +111,7 @@ mipt-rag/
 │       │   ├── storage.py          # FragmentStorage: CRUD + транзакционная индексация + отчёт
 │       │   └── searcher.py         # FragmentSearcher: гибридный поиск (pgvector + FTS + RRF)
 │       └── scripts/
-│           └── ingest.py           # CLI-скрипт пакетной загрузки датасета по конфигу
+│           └── ingest.py           # CLI: тот же пайплайн по пути к zip (для проверки, не для пользователя)
 └── tests/
     └── test_indexing.py            # Автотесты парсера, чанкера, CRUD, изоляции корпусов и ошибок
 ```
@@ -112,7 +127,7 @@ pgvector==0.3.6                 # Регистрация типа vector в psyc
 pydantic-settings==2.8.1        # Чтение конфигурации из .env
 python-docx==1.1.2              # Парсинг .docx (абзацы и таблицы)
 pymupdf==1.25.3                 # Быстрый парсинг .pdf (на случай PDF в Dataset B)
-python-multipart==0.0.20        # Загрузка файлов через FastAPI UploadFile
+python-multipart==0.0.20        # Приём одного zip-архива через FastAPI UploadFile
 sentence-transformers==3.4.1    # Локальные эмбеддинги (если EMBEDDING_PROVIDER=local)
 pytest==8.3.5                   # Тесты
 ```
@@ -133,10 +148,14 @@ POSTGRES_PASSWORD=rag_password
 POSTGRES_DB=rag_db
 DATABASE_URL=postgresql://rag_user:rag_password@db:5432/rag_db
 
-# --- Датасет (МЕНЯЕТСЯ ПРИ ПЕРЕХОДЕ НА DATASET B) ---
-DATASET_PATH=/data/Dataset_A
+# --- Загрузка корпуса (МЕНЯЕТСЯ ПРИ ПЕРЕХОДЕ НА DATASET B) ---
+# Интерфейс принимает zip напрямую. Путь ниже — для CLI и автопроверки, тот же пайплайн.
+DATASET_ARCHIVE=/data/Dataset_A.zip
 CORPUS_NAME=Dataset_A
 SUPPORTED_EXTENSIONS=.docx,.pdf,.txt,.md
+MAX_ARCHIVE_BYTES=209715200
+MAX_UNPACKED_BYTES=524288000
+MAX_FILES_IN_ARCHIVE=5000
 
 # --- Параметры чанкинга (ФИКСИРУЮТСЯ ДО FREEZE) ---
 CHUNK_SIZE=1000
@@ -194,7 +213,7 @@ services:
       db:
         condition: service_healthy
     volumes:
-      # Монтируем папку с датасетами (read-only), чтобы можно было подменить путь на Dataset B
+      # Zip для CLI-проверки. Загрузка из интерфейса пишется во временный каталог контейнера.
       - ./data:/data:ro
       # Кэш HuggingFace, чтобы модель эмбеддингов не скачивалась при каждом перезапуске
       - hf_cache:/root/.cache/huggingface
@@ -207,14 +226,16 @@ volumes:
 
 ### 4.3. Как происходит переход на `Dataset B` (после freeze)
 
-Ни одной строки кода не меняется. Достаточно положить папку `Dataset_B` в `./data/Dataset_B` (или примонтировать свой путь) и запустить:
+Ни одной строки кода не меняется. Пользователь загружает zip `Dataset B` через интерфейс в новый корпус. Повторная загрузка в уже существующий корпус пересобирает его целиком, а не дополняет файлами.
+
+Для проверки без UI тот же пайплайн запускается по пути к архиву:
 
 ```bash
-DATASET_PATH=/data/Dataset_B CORPUS_NAME=Dataset_B \
+DATASET_ARCHIVE=/data/Dataset_B.zip CORPUS_NAME=Dataset_B \
   docker compose run --rm app python -m src.scripts.ingest --report-out /tmp/report_b.json
 ```
 
-Или поменять две строки в `.env` (`DATASET_PATH` и `CORPUS_NAME`) и выполнить `docker compose run --rm app python -m src.scripts.ingest`.
+Или меняются две строки в `.env` (`DATASET_ARCHIVE` и `CORPUS_NAME`) и выполняется `docker compose run --rm app python -m src.scripts.ingest`.
 
 ---
 
@@ -243,7 +264,7 @@ CREATE TABLE IF NOT EXISTS documents (
     title         TEXT NOT NULL,                 -- человекочитаемое название
     topic         TEXT NOT NULL DEFAULT '',      -- тема (если есть в manifest)
     sha256        TEXT NOT NULL DEFAULT '',      -- хэш файла для идемпотентности и детекции изменений
-    source_path   TEXT NOT NULL DEFAULT '',      -- исходный путь при batch-импорте
+    source_path   TEXT NOT NULL DEFAULT '',      -- путь файла внутри загруженного zip
     status        TEXT NOT NULL DEFAULT 'pending', -- pending | indexed | failed
     error_message TEXT,                          -- причина ошибки (если status = 'failed')
     chunks_count  INTEGER NOT NULL DEFAULT 0,
@@ -269,11 +290,11 @@ CREATE TABLE IF NOT EXISTS chunks (
     UNIQUE (document_id, chunk_index)
 );
 
--- 4. Журнал запусков пакетной индексации (для отчёта об ошибках)
+-- 4. Журнал единовременных прогонов zip (для отчёта об ошибках)
 CREATE TABLE IF NOT EXISTS ingestion_runs (
     id           UUID PRIMARY KEY,
     corpus_id    UUID NOT NULL REFERENCES corpora(id) ON DELETE CASCADE,
-    source_dir   TEXT NOT NULL,
+    source_dir   TEXT NOT NULL,                  -- имя загруженного zip-архива
     total_files  INTEGER NOT NULL DEFAULT 0,
     indexed      INTEGER NOT NULL DEFAULT 0,
     skipped      INTEGER NOT NULL DEFAULT 0,
@@ -300,7 +321,8 @@ CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw
 ### Почему эта схема удобна
 - `ON DELETE CASCADE` гарантирует: удалили документ → автоматически удалились все его чанки; удалили корпус → удалились все документы и чанки. Никакого мусора в индексе.
 - `tsv ... GENERATED ALWAYS AS (...) STORED` — Postgres сам пересчитывает полнотекстовый индекс при каждом `INSERT` в `chunks`.
-- `UNIQUE (corpus_id, filename)` не даёт создать дубль файла при повторной загрузке — файл обновляется.
+- `UNIQUE (corpus_id, filename)` не даёт записать два документа с одним именем внутри одного прогона архива.
+- Повторная загрузка zip в тот же корпус не дополняет индекс: перед новым прогоном документы и чанки этого корпуса удаляются.
 
 ---
 
@@ -320,9 +342,12 @@ class IndexingSettings(BaseSettings):
 
     database_url: str = "postgresql://rag_user:rag_password@localhost:5432/rag_db"
 
-    dataset_path: Path = Path("/data/Dataset_A")
+    dataset_archive: Path = Path("/data/Dataset_A.zip")
     corpus_name: str = "Dataset_A"
     supported_extensions: str = ".docx,.pdf,.txt,.md"
+    max_archive_bytes: int = 209_715_200
+    max_unpacked_bytes: int = 524_288_000
+    max_files_in_archive: int = 5000
 
     chunk_size: int = 1000
     chunk_overlap: int = 180
@@ -346,16 +371,27 @@ class IndexingSettings(BaseSettings):
         return {ext.strip().lower() for ext in self.supported_extensions.split(",") if ext.strip()}
 ```
 
-### 6.2. Контракты данных (`app/src/data/models.py`)
+### 6.2. Контракты данных (`app/src/data/contracts.py`)
 
-Эти модели нужно **согласовать с тимлидом (API) и коллегой по модулю «Поиск и ответы»**, чтобы стыковка прошла без переписываний:
+Источник истины для публичных типов модуля — `app/src/data/contracts.py` (реэкспорт через `app/src/data/__init__.py`). Модуль «Поиск и ответы» уже импортирует оттуда `DocumentLocation`, поэтому отдельный файл моделей не заводим, а имена из этого плана сводим к контрактам:
+
+| В плане | В `contracts.py` |
+| --- | --- |
+| `SearchResult` | `Fragment` (+ `DocumentLocation` в поле `source`) |
+| `location` (dict) | `DocumentLocation.locator` (строка, например `"Раздел 2, стр. 4, абз. 25–31"`) |
+| `IngestionReport` | `IndexReport` |
+| `DocumentError` | `IndexFailure` |
+| `status` / `error_message` документа | `Document.index_status` / `Document.index_error` |
+| `FragmentSearcher.search` | `FragmentIndex.search(corpus_id, query, *, limit)` |
+| операции с корпусом в `FragmentStorage` | `CorpusManager` |
+| `ingest_archive` | `CorpusIndexer.ingest_archive(corpus_id, archive)`; `ingest_directory` и `upsert_document` — внутренние шаги, в контракт не входят |
+
+Идентификаторы в контрактах — `str`, поэтому `UUID` из БД отдаём наружу через `str(uuid)`. Статус `indexing` из `IndexStatus` нужно добавить в допустимые значения `documents.status`.
+
+Внутренние типы пайплайна наружу не выходят и в контракты не попадают. Они лежат рядом с кодом, который их создаёт:
 
 ```python
-from dataclasses import dataclass, field
-from typing import Any
-from uuid import UUID
-
-
+# parsers.py
 @dataclass
 class ParsedBlock:
     """Один логический блок документа (абзац или таблица)."""
@@ -366,6 +402,7 @@ class ParsedBlock:
     paragraph_idx: int       # порядковый номер блока в документе (1-based)
 
 
+# chunker.py
 @dataclass
 class ChunkDraft:
     """Готовый фрагмент до записи в БД."""
@@ -373,40 +410,9 @@ class ChunkDraft:
     content: str
     search_text: str
     location: dict[str, Any] # {"section": ..., "page": ..., "paragraph_start": ..., "paragraph_end": ...}
-
-
-@dataclass
-class DocumentError:
-    filename: str
-    reason: str
-
-
-@dataclass
-class IngestionReport:
-    corpus_id: UUID
-    corpus_name: str
-    source_dir: str
-    total_files: int = 0
-    indexed: int = 0
-    skipped: int = 0
-    failed: int = 0
-    errors: list[DocumentError] = field(default_factory=list)
-    duration_sec: float = 0.0
-
-
-@dataclass
-class SearchResult:
-    """То, что FragmentSearcher возвращает модулю 'Поиск и ответы'."""
-    chunk_id: UUID
-    document_id: UUID
-    filename: str
-    doc_title: str
-    content: str
-    location: dict[str, Any]
-    score: float
-    dense_score: float | None = None
-    fts_score: float | None = None
 ```
+
+Структурированный `location` хранится в `chunks.location` (JSONB), а в `DocumentLocation.locator` при выдаче из `FragmentIndex.search` превращается в строку.
 
 ### 6.3. Подключение к БД (`app/src/data/db.py`)
 
@@ -561,17 +567,37 @@ def table_to_markdown(table: Table) -> str:
 
 ### 6.8. Хранилище и индексация (`app/src/data/storage.py`)
 
-Класс `FragmentStorage` реализует все операции с корпусами и документами:
+Класс `FragmentStorage` работает с корпусом целиком. Пользовательский вход один — `ingest_archive`. Обход каталога и запись одного файла нужны только как шаги этого прогона.
 
-1. **CRUD корпусов**:
+1. **Операции с корпусом**:
    - `get_or_create_corpus(name: str, description: str = "") -> UUID`
    - `list_corpora() -> list[dict]`
    - `rename_corpus(corpus_id: UUID, new_name: str)`
-   - `delete_corpus(corpus_id: UUID)` — `DELETE FROM corpora WHERE id = %s` (каскадно удалит все документы и чанки).
+   - `delete_corpus(corpus_id: UUID)` — `DELETE FROM corpora WHERE id = %s` (каскадно удалит все документы и чанки). Отдельного удаления одного файла нет: корпус либо удаляется, либо целиком заменяется новым архивом.
 
-2. **Индексация одного документа `upsert_document(corpus_id, file_path, metadata=None)`**:
-   - Шаг A: посчитать `sha256` файла. Проверить в `documents`, есть ли запись `(corpus_id, filename)`.
-     - Если есть, `sha256` совпадает и `status == 'indexed'` → возвращаем `"skipped"` (идемпотентность: повторный прогон ничего не ломает и работает мгновенно).
+2. **Единовременная загрузка `ingest_archive(corpus_id, zip_path: Path) -> IngestionReport`**:
+   - Проверяет, что файл — zip и его размер не больше `max_archive_bytes`. Иначе возвращает ошибку прогона, не начиная индексацию.
+   - Распаковывает архив во временный каталог через `zipfile.ZipFile`.
+   - Для каждой записи архива:
+     - абсолютный путь, `..` в частях пути или выход за временный каталог — zip-slip: прогон прерывается, в отчёт пишется имя архива и причина;
+     - по ходу распаковки считаются суммарный размер и число файлов. Превышение `max_unpacked_bytes` или `max_files_in_archive` прерывает прогон (защита от zip-bomb).
+   - Перед индексацией очищает корпус: `DELETE FROM documents WHERE corpus_id = %s` (чанки удалятся каскадом). Старые фрагменты не остаются в поиске.
+   - Вызывает `ingest_directory` по распакованному каталогу. В `ingestion_runs.source_dir` сохраняет имя zip, а не путь временного каталога.
+   - В `finally` удаляет временный каталог, даже если индексация упала.
+   - Возвращает один `IngestionReport` на весь архив.
+
+3. **Обход распакованного каталога `ingest_directory(corpus_id, dir_path: Path) -> IngestionReport`**:
+   - Вызывается только из `ingest_archive` (и из CLI, который сначала распаковывает zip тем же методом). Это не отдельная пользовательская загрузка папки.
+   - Рекурсивно находит файлы (`sorted(dir_path.rglob("*"))`), пропуская скрытые файлы (`.DS_Store`, `~$temp.docx`), `README.md` (если он служебный — или можно задавать `ignore_files` в конфиге) и `manifest.jsonl`.
+   - Читает опциональный `manifest.jsonl`.
+   - Для каждого файла:
+     - Если расширение не входит в `settings.extensions_set` — фиксирует ошибку в `report.errors` (не падает).
+     - Если то же имя файла уже встретилось в этом архиве — фиксирует ошибку «дубль имени» и не перезаписывает первый документ.
+     - Иначе вызывает `upsert_document(...)` и обновляет счётчики `indexed` / `failed`. Счётчик `skipped` для этого сценария остаётся 0: прогон всегда строит корпус заново.
+   - Сохраняет `IngestionReport` в таблицу `ingestion_runs` и возвращает объект отчёта.
+
+4. **Индексация одного файла внутри прогона `upsert_document(corpus_id, file_path, metadata=None)`**:
+   - Шаг A: посчитать `sha256` и записать его в `documents` (для отчёта и сверки, не для дозагрузки файла).
    - Шаг B (внутри `try:`):
      - `extracted_title, blocks = parse_file(file_path)`
      - `clean_blocks = clean_blocks_pipeline(blocks)`
@@ -579,25 +605,13 @@ def table_to_markdown(table: Table) -> str:
      - `chunks = chunk_blocks(clean_blocks, doc_title=title, settings=self.settings)`
      - `vectors = self.embedder.embed_documents([c.search_text for c in chunks])`
      - **В одной транзакции (`with conn.transaction():`)**:
-       1. `INSERT INTO documents (...) VALUES (...) ON CONFLICT (corpus_id, filename) DO UPDATE SET ... RETURNING id` (ставим `status='indexed'`, `error_message=NULL`, `chunks_count=len(chunks)`, `sha256=...`, `updated_at=now()`).
-       2. `DELETE FROM chunks WHERE document_id = %s` (удаляем старые чанки, если это была замена файла).
-       3. `executemany("INSERT INTO chunks (...) VALUES (...)", rows)` — вставляем новые чанки.
+       1. `INSERT INTO documents (...) VALUES (...) RETURNING id` (ставим `status='indexed'`, `error_message=NULL`, `chunks_count=len(chunks)`, `sha256=...`, `source_path` — путь внутри архива).
+       2. `executemany("INSERT INTO chunks (...) VALUES (...)", rows)` — вставляем чанки этого файла.
      - Возвращаем `"indexed"`.
    - Шаг C (`except Exception as exc:`):
      - Логируем ошибку с именем файла.
-     - Записываем в `documents` (через `ON CONFLICT DO UPDATE`) `status='failed'`, `error_message=f"{type(exc).__name__}: {exc}"`, `chunks_count=0`, а старые чанки (если были) удаляем.
-     - Возвращаем `("failed", str(exc))` — **исключение наружу не пробрасываем**, чтобы пакетная индексация продолжила обрабатывать остальные файлы!
-
-3. **Пакетная индексация каталога `ingest_directory(corpus_id, dir_path: Path) -> IngestionReport`**:
-   - Рекурсивно находит файлы (`sorted(dir_path.rglob("*"))`), пропуская скрытые файлы (`.DS_Store`, `~$temp.docx`), `README.md` (если он служебный — или можно задавать `ignore_files` в конфиге) и `manifest.jsonl`.
-   - Читает опциональный `manifest.jsonl`.
-   - Для каждого файла:
-     - Если расширение не входит в `settings.extensions_set` — фиксирует ошибку в `report.errors` (не падает).
-     - Иначе вызывает `upsert_document(...)` и обновляет счётчики `indexed` / `skipped` / `failed`.
-   - Сохраняет `IngestionReport` в таблицу `ingestion_runs` и возвращает объект отчёта.
-
-4. **Удаление документа `delete_document(corpus_id, document_id)`**:
-   - `DELETE FROM documents WHERE id = %s AND corpus_id = %s` (чанки удалятся автоматически по `ON DELETE CASCADE`).
+     - Записываем в `documents` `status='failed'`, `error_message=f"{type(exc).__name__}: {exc}"`, `chunks_count=0`.
+     - Возвращаем `("failed", str(exc))` — **исключение наружу не пробрасываем**, чтобы прогон архива продолжил остальные файлы.
 
 ### 6.9. Гибридный поиск (`app/src/data/searcher.py`)
 
@@ -666,25 +680,27 @@ LIMIT %(top_k)s;
 
 ### 7.1. CLI-скрипт (`app/src/scripts/ingest.py`)
 
-Запускается как `python -m src.scripts.ingest` (читает всё из `.env`, при желании параметры можно переопределить флагами `--dataset-path`, `--corpus-name`, `--report-out`):
+Нужен для автопроверки и локального прогона, не для пользователя. Пользователь загружает тот же zip через интерфейс. Запуск: `python -m src.scripts.ingest` (архив и имя корпуса из `.env`; флаги `--archive`, `--corpus-name`, `--report-out` их переопределяют).
 1. Инициализирует конфиг, пул БД, схему (`init_schema`) и `EmbeddingClient`.
 2. Вызывает `corpus_id = storage.get_or_create_corpus(corpus_name)`.
-3. Вызывает `report = storage.ingest_directory(corpus_id, dataset_path)`.
-4. Печатает краткую сводку в stdout (всего файлов, проиндексировано, пропущено, ошибок, время, список ошибок).
+3. Вызывает `report = storage.ingest_archive(corpus_id, dataset_archive)`.
+4. Печатает краткую сводку в stdout (всего файлов, проиндексировано, ошибок, время, список ошибок).
 5. Если передан `--report-out`, сохраняет JSON-отчёт в файл (удобно показывать заказчику на защите!).
 
 ### 7.2. Эндпоинты REST API (`app/src/api/corpora.py`)
 
-Согласуйте с тимлидом (компонент «Сервис и интеграция»):
+Согласуйте с тимлидом (компонент «Сервис и интеграция»). Загрузка файлов — одно действие в интерфейсе: пользователь выбирает zip, клиент отправляет его одним запросом. Поштучных эндпоинтов загрузки, замены и удаления файла нет.
+
 - `GET /corpora` — список корпусов.
-- `POST /corpora` — создать корпус.
+- `POST /corpora/archive` — создать корпус и сразу проиндексировать его. Тело: `multipart/form-data`, поля `file` (zip) и `name` (имя корпуса). Ответ: `corpus_id` и один отчёт индексации.
+- `POST /corpora/{corpus_id}/archive` — ещё раз загрузить zip в существующий корпус. Содержимое пересобирается целиком, старые чанки в поиск не попадают.
 - `PATCH /corpora/{corpus_id}` — переименовать корпус.
-- `DELETE /corpora/{corpus_id}` — удалить корпус (и все его чанки).
+- `DELETE /corpora/{corpus_id}` — удалить корпус и весь его индекс.
 - `GET /corpora/{corpus_id}/documents` — список документов со статусами (`indexed`/`failed`) и текстом ошибки.
-- `POST /corpora/{corpus_id}/documents` — загрузить/заменить файл (`UploadFile`), сохранить во временный файл, прогнать `storage.upsert_document(...)`, вернуть статус.
-- `DELETE /corpora/{corpus_id}/documents/{doc_id}` — удалить документ из корпуса и индекса.
-- `GET /corpora/{corpus_id}/ingestion-reports` — история прогонов и отчёт об ошибках.
+- `GET /corpora/{corpus_id}/ingestion-reports` — история прогонов. Для интерфейса важен последний отчёт: счётчики и ошибки по файлам внутри архива.
 - `POST /corpora/{corpus_id}/search` — отладочный эндпоинт поиска (`{"query": "...", "top_k": 5}`) для быстрой ручной проверки и тестов.
+
+Пока идёт `ingest_archive`, повторный запрос на тот же `corpus_id` отвечает `409`: корпус уже индексируется. Клиент показывает отчёт одного завершённого прогона, а не статус каждого файла по отдельной загрузке.
 
 ---
 
@@ -697,14 +713,14 @@ LIMIT %(top_k)s;
 1. **Поднять PostgreSQL с pgvector**
    - Создать `docker-compose.yml` и `.env.example` (скопировать в `.env`).
    - Запустить `docker compose up -d db` и убедиться, что `docker exec -it rag-postgres psql -U rag_user -d rag_db -c "SELECT 1;"` работает.
-2. **Создать `config.py`, `models.py`, `schema.sql`, `db.py`**
+2. **Создать `config.py`, `schema.sql`, `db.py`** (контракты уже лежат в `contracts.py`)
    - Запустить короткий скрипт, который вызывает `init_schema(pool, 768)` и проверить через `\dt` в `psql`, что создались 4 таблицы (`corpora`, `documents`, `chunks`, `ingestion_runs`).
 3. **Реализовать `parsers.py` и `cleaner.py` (сначала для `.docx`)**
    - Прогнать парсер локально на всех 88 файлах из `data/Dataset_A/documents/` и вывести в консоль: сколько файлов распарсилось без ошибок, сколько таблиц извлеклось (должно быть ~378), сколько символов получилось.
 4. **Реализовать `chunker.py`**
    - Прогнать на 2–3 файлах (`A-HR-001.docx`, `A-HR-006.docx`, `A-REG-004.docx`) и глазами проверить 10 первых чанков: не режутся ли слова пополам, попали ли таблицы, заполнен ли `location` (`section`, `page`, `paragraph_start`).
 5. **Реализовать `embeddings.py` и `storage.py`**
-   - Проиндексировать сначала 3 файла, затем весь `Dataset A` через `python -m src.scripts.ingest`.
+   - Собрать маленький zip из 3 файлов и проиндексировать его через `ingest_archive`. Затем прогнать `data/Dataset_A.zip` через `python -m src.scripts.ingest`.
    - Проверить в БД: `SELECT status, count(*) FROM documents GROUP BY status;` и `SELECT count(*) FROM chunks;`.
 6. **Реализовать `searcher.py` (гибридный поиск)**
    - Проверить на 5–10 реальных вопросах к `Dataset A` (например, про охрану труда, пароль, командировки, ипотеку, OpenVPN): попадает ли нужный документ и нужный абзац в `top-5`.
@@ -713,9 +729,9 @@ LIMIT %(top_k)s;
 ### Этап 2. Релизная версия (до 16 декабря)
 
 7. **Добавить парсеры `.pdf`, `.txt`, `.md`** — чтобы `Dataset B` с другими форматами не сломал пайплайн.
-8. **Доделать полный CRUD и REST API (`corpora.py`)** — создание/переименование/удаление корпусов, загрузка/замена/удаление отдельных файлов с мгновенным обновлением индекса, просмотр отчёта об ошибках.
-9. **Упаковать всё в Docker Compose** — собрать `app/Dockerfile`, проверить полный запуск с нуля по `README.md` (`docker compose up -d --build` + `ingest`).
-10. **Провести репетицию `Dataset B`** — создать локально тестовую папку `Dataset_B_test` **без `manifest.jsonl`**, положить туда 2 `.docx`, 1 `.pdf`, 1 `.txt`, 1 пустой `.txt` и 1 битый `.docx` (например, переименованный бинарник). Проиндексировать **только сменой `DATASET_PATH` и `CORPUS_NAME`** и проверить отчёт об ошибках и изоляцию поиска.
+8. **Доделать REST API (`corpora.py`) и приём zip в интерфейсе** — создание корпуса одним архивом, повторная загрузка zip как полная пересборка, переименование и удаление корпуса, просмотр документов и одного отчёта об ошибках. Отдельной загрузки файла нет.
+9. **Упаковать всё в Docker Compose** — собрать `app/Dockerfile`, проверить полный запуск с нуля по `README.md` (`docker compose up -d --build` и один zip через интерфейс или `ingest`).
+10. **Провести репетицию `Dataset B`** — собрать `Dataset_B_test.zip` **без `manifest.jsonl`**: 2 `.docx`, 1 `.pdf`, 1 `.txt`, 1 пустой `.txt` и 1 битый `.docx` (например, переименованный бинарник). Загрузить его тем же эндпоинтом архива (или CLI со сменой только `DATASET_ARCHIVE` и `CORPUS_NAME`) и проверить отчёт об ошибках и изоляцию поиска.
 11. **Написать автотесты (`tests/test_indexing.py`)** и замерить время индексации + пиковую память на `Dataset A` (пригодится для презентации).
 
 ---
@@ -723,13 +739,14 @@ LIMIT %(top_k)s;
 ## 9. Чек-лист приёмки и типичные ошибки
 
 ### Как проверить, что модуль готов к сдаче
-- [ ] `Dataset A` (88 документов) индексируется без падений; в отчёте указаны количества `indexed`, `skipped`, `failed` и время работы.
-- [ ] Повторный запуск индексации `Dataset A` помечает все 88 файлов как `skipped` (дубликаты чанков не создаются).
-- [ ] Замена файла (изменился текст → изменился `sha256`) полностью удаляет старые чанки и записывает новые.
-- [ ] Удаление документа или корпуса полностью убирает его фрагменты из результатов поиска.
-- [ ] Битый или пустой файл не роняет индексацию, а попадает в отчёт с именем файла и понятной причиной.
+- [ ] `Dataset A` (88 документов в одном zip) индексируется одним прогоном без падений; в отчёте указаны количества `indexed`, `failed` и время работы.
+- [ ] Повторная загрузка того же zip пересобирает корпус и не оставляет второй копии чанков.
+- [ ] Загрузка другого zip в тот же корпус убирает из поиска документы, которых нет в новом архиве.
+- [ ] Удаление корпуса полностью убирает его фрагменты из результатов поиска.
+- [ ] Битый или пустой файл внутри архива не роняет прогон, а попадает в отчёт с именем файла и понятной причиной.
+- [ ] Архив не-zip, zip-slip и архив больше лимита отклоняются до записи чанков.
 - [ ] Поиск с `corpus_id = Dataset_B` никогда не возвращает чанки из `Dataset_A` (и наоборот).
-- [ ] Переход на новый каталог (`Dataset_B_test`) работает без единой правки Python-кода.
+- [ ] Переход на `Dataset_B_test.zip` работает без единой правки Python-кода: тот же интерфейс или смена `DATASET_ARCHIVE` и `CORPUS_NAME`.
 
 ### Частые ошибки, которых стоит избегать
 1. **Чтение `.docx` только через `doc.paragraphs`** → потеря всех таблиц. Всегда итерируйтесь по `doc.element.body`.
