@@ -52,7 +52,10 @@ class IndexReport:
 
 
 class CorpusManager(Protocol):
-    """Управление корпусами, документами и их записями в индексе."""
+    """Управление корпусами и просмотр их документов.
+
+    Документы попадают в корпус только через CorpusIndexer.ingest_archive.
+    """
 
     def create_corpus(self, name: str) -> Corpus: ...
     def get_corpus(self, corpus_id: str) -> Corpus | None: ...
@@ -63,30 +66,20 @@ class CorpusManager(Protocol):
         """Удаляет корпус, его документы и их записи из индекса."""
         ...
 
-    def add_document(self, corpus_id: str, filename: str, content: bytes) -> Document:
-        """Сохраняет документ и запускает его индексацию."""
-        ...
-
     def get_document(self, corpus_id: str, document_id: str) -> Document | None: ...
     def list_documents(self, corpus_id: str) -> Sequence[Document]: ...
-    def read_document(self, corpus_id: str, document_id: str) -> bytes: ...
-
-    def replace_document(
-        self, corpus_id: str, document_id: str, filename: str, content: bytes
-    ) -> Document:
-        """Сохраняет ID документа, исключает старые фрагменты из поиска и запускает индексацию."""
-        ...
-
-    def delete_document(self, corpus_id: str, document_id: str) -> None:
-        """Удаляет документ и его записи из индекса."""
-        ...
 
 
 class CorpusIndexer(Protocol):
-    """Импорт файлов, построение и перестроение индекса существующего корпуса."""
+    """Построение индекса корпуса из одного zip-архива."""
 
-    def index_corpus(self, corpus_id: str) -> IndexReport: ...
-    def import_directory(self, corpus_id: str, path: Path) -> IndexReport: ...
+    def ingest_archive(self, corpus_id: str, archive: Path) -> IndexReport:
+        """Заменяет содержимое корпуса документами из архива и индексирует их.
+
+        Ошибка отдельного файла попадает в отчёт и не останавливает прогон.
+        Небезопасный или превышающий лимиты архив отклоняется до изменения корпуса.
+        """
+        ...
 
 
 class FragmentIndex(Protocol):
@@ -104,3 +97,5 @@ class DataComponents:
     corpora: CorpusManager
     indexer: CorpusIndexer
     fragments: FragmentIndex
+    baseline: FragmentIndex
+    """Лексический TF-IDF поиск по тем же фрагментам, что и fragments; для сравнения в оценке."""
