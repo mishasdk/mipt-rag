@@ -1,8 +1,5 @@
-**
-!app/
-!app/**
 **/__pycache__/
 **/*.pyc
 **/.env
 **/.env.*
-app/tests/
+tests/
