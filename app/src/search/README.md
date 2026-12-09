@@ -57,5 +57,5 @@ response.refused, response.message, response.citations
 
 ```bash
 pip install -r app/requirements.txt
-python -m pytest tests/search
+python -m pytest app/tests/search
 ```
