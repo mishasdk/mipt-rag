@@ -2,7 +2,10 @@
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+.pytest_cache
 .env
+.env.*
+!.env.example
 
 # macOS system files
 .DS_Store

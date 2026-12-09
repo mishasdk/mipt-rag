@@ -55,6 +55,8 @@ class CorpusManager(Protocol):
     """Управление корпусами и просмотр их документов.
 
     Документы попадают в корпус только через CorpusIndexer.ingest_archive.
+    get_corpus и get_document возвращают None для отсутствующего ресурса.
+    Остальные операции по ID поднимают KeyError, если корпус или документ не найден.
     """
 
     def create_corpus(self, name: str) -> Corpus: ...
