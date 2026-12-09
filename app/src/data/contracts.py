@@ -97,3 +97,5 @@ class DataComponents:
     corpora: CorpusManager
     indexer: CorpusIndexer
     fragments: FragmentIndex
+    baseline: FragmentIndex
+    """Лексический TF-IDF поиск по тем же фрагментам, что и fragments; для сравнения в оценке."""

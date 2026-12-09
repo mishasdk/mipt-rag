@@ -109,7 +109,8 @@ mipt-rag/
 │       │   ├── chunker.py          # Разбиение на чанки с сохранением location
 │       │   ├── embeddings.py       # Адаптер эмбеддингов (локальный и OpenAI-совместимый API)
 │       │   ├── storage.py          # FragmentStorage: CRUD + транзакционная индексация + отчёт
-│       │   └── searcher.py         # FragmentSearcher: гибридный поиск (pgvector + FTS + RRF)
+│       │   ├── searcher.py         # FragmentSearcher: гибридный поиск (pgvector + FTS + RRF)
+│       │   └── baseline.py         # TfidfBaseline: лексический TF-IDF поиск для сравнения в оценке
 │       └── scripts/
 │           └── ingest.py           # CLI: тот же пайплайн по пути к zip (для проверки, не для пользователя)
 └── tests/
@@ -129,6 +130,7 @@ python-docx==1.1.2              # Парсинг .docx (абзацы и табл
 pymupdf==1.25.3                 # Быстрый парсинг .pdf (на случай PDF в Dataset B)
 python-multipart==0.0.20        # Приём одного zip-архива через FastAPI UploadFile
 sentence-transformers==3.4.1    # Локальные эмбеддинги (если EMBEDDING_PROVIDER=local)
+scikit-learn==1.6.1             # TfidfVectorizer для лексического бейзлайна
 pytest==8.3.5                   # Тесты
 ```
 
@@ -382,7 +384,8 @@ class IndexingSettings(BaseSettings):
 | `IngestionReport` | `IndexReport` |
 | `DocumentError` | `IndexFailure` |
 | `status` / `error_message` документа | `Document.index_status` / `Document.index_error` |
-| `FragmentSearcher.search` | `FragmentIndex.search(corpus_id, query, *, limit)` |
+| `FragmentSearcher.search` | `FragmentIndex.search(corpus_id, query, *, limit)`, поле `DataComponents.fragments` |
+| `TfidfBaseline.search` | тот же `FragmentIndex`, поле `DataComponents.baseline` |
 | операции с корпусом в `FragmentStorage` | `CorpusManager` |
 | `ingest_archive` | `CorpusIndexer.ingest_archive(corpus_id, archive)`; `ingest_directory` и `upsert_document` — внутренние шаги, в контракт не входят |
 
@@ -672,7 +675,26 @@ LIMIT %(top_k)s;
 
 #### Зачем здесь 2 важных штриха:
 1. **Защита от пустого/некорректного запроса в FTS**: перед передачей `query_text` очистите его от лишних кавычек/операторов (`re.sub(r"[^\w\s-]", " ", query)`) или используйте `plainto_tsquery('russian', ...)` — тогда запрос пользователя с кавычками или скобками никогда не вызовет SQL-ошибку.
-2. **Бонус для коллеги по бенчмарку**: добавьте рядом метод `search_lexical(corpus_id, query, top_k)` (только CTE `fts`) и `search_dense(corpus_id, query, top_k)` (только CTE `dense`) — команде будет очень легко сравнить лексический baseline, чистый векторный поиск и гибрид на одних и тех же чанках!
+2. **Для анализа в бенчмарке** можно добавить внутренние методы `search_fts(...)` (только CTE `fts`) и `search_dense(...)` (только CTE `dense`), чтобы показать вклад каждой половины гибрида. Обязательный бейзлайн из кейса — отдельный TF-IDF, см. 6.10.
+
+### 6.10. Лексический бейзлайн TF-IDF (`app/src/data/baseline.py`)
+
+Кейс требует сравнить итоговый поиск с простым лексическим (BM25 или TF-IDF). Класс `TfidfBaseline` реализует тот же протокол `FragmentIndex`, что и `FragmentSearcher`, и отдаётся в `DataComponents.baseline`. Бенчмарк просто подставляет одну реализацию вместо другой: те же вопросы, тот же корпус, те же фрагменты и тот же формат `Fragment`, поэтому метрики сравнимы.
+
+Почему TF-IDF в Python, а не FTS в PostgreSQL: `ts_rank_cd` не учитывает редкость слова по корпусу (нет IDF), то есть это не TF-IDF и не BM25 в смысле кейса.
+
+Устройство:
+1. **Источник данных — таблица `chunks`.** Бейзлайн не режет документы сам: берёт `id`, `search_text`, `location` и имя файла тех же чанков корпуса (`WHERE corpus_id = %s`). Так разница в метриках объясняется только ранжированием, а не чанкингом.
+2. **Индекс на корпус в памяти.** `TfidfVectorizer` обучается на `search_text` всех чанков корпуса при первом запросе и кэшируется по `corpus_id`. Ключ кэша — `(corpus_id, id последнего ingestion_runs)`: после повторной загрузки архива индекс строится заново. На ~2 500 чанков Dataset A это доли секунды и несколько мегабайт.
+3. **Параметры фиксированы в коде** (часть бейзлайна, а не настройка под датасет): `lowercase=True`, `token_pattern=r"(?u)\b\w\w+\b"`, `sublinear_tf=True`, `ngram_range=(1, 1)`, без стемминга и стоп-слов.
+4. **Поиск.** Запрос переводится тем же векторизатором; так как векторы TF-IDF L2-нормированы, косинус считается через `linear_kernel(query_vec, matrix)`. Берём `limit` лучших с оценкой > 0 и собираем `Fragment` тем же хелпером, что и `FragmentSearcher` (одинаковый `DocumentLocation.locator`).
+5. **Пустой корпус или запрос без известных слов** — возвращает пустой список, без исключений.
+
+```python
+class TfidfBaseline:
+    def __init__(self, pool: ConnectionPool) -> None: ...
+    def search(self, corpus_id: str, query: str, *, limit: int) -> Sequence[Fragment]: ...
+```
 
 ---
 
@@ -725,6 +747,7 @@ LIMIT %(top_k)s;
 6. **Реализовать `searcher.py` (гибридный поиск)**
    - Проверить на 5–10 реальных вопросах к `Dataset A` (например, про охрану труда, пароль, командировки, ипотеку, OpenVPN): попадает ли нужный документ и нужный абзац в `top-5`.
    - Передать `FragmentSearcher` коллеге из модуля «Поиск и ответы».
+   - Реализовать `baseline.py` (TF-IDF) и на тех же вопросах сравнить его `top-5` с гибридом. Передать `TfidfBaseline` коллеге из модуля «Бенчмарк и оценка».
 
 ### Этап 2. Релизная версия (до 16 декабря)
 
@@ -746,6 +769,7 @@ LIMIT %(top_k)s;
 - [ ] Битый или пустой файл внутри архива не роняет прогон, а попадает в отчёт с именем файла и понятной причиной.
 - [ ] Архив не-zip, zip-slip и архив больше лимита отклоняются до записи чанков.
 - [ ] Поиск с `corpus_id = Dataset_B` никогда не возвращает чанки из `Dataset_A` (и наоборот).
+- [ ] `TfidfBaseline` ищет по тем же чанкам, что и гибрид, возвращает `Fragment` в том же формате и пересобирает индекс после повторной загрузки архива.
 - [ ] Переход на `Dataset_B_test.zip` работает без единой правки Python-кода: тот же интерфейс или смена `DATASET_ARCHIVE` и `CORPUS_NAME`.
 
 ### Частые ошибки, которых стоит избегать
