@@ -17,3 +17,5 @@ ehthumbs.db
 Thumbs.db
 
 *.docx
+notebooks/data/data/Dataset_A/manifest.jsonl
+notebooks/data/data/Dataset_A/README.md

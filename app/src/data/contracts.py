@@ -100,4 +100,4 @@ class DataComponents:
     indexer: CorpusIndexer
     fragments: FragmentIndex
     baseline: FragmentIndex
-    """Лексический TF-IDF поиск по тем же фрагментам, что и fragments; для сравнения в оценке."""
+    """Лексический BM25 по фрагментам корпуса; для сравнения в оценке."""
