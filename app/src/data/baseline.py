@@ -95,7 +95,7 @@ def prepare_dataset(dataset_name: str, data_dir: Path | None = None) -> Path:
 
 
 class Bm25Index:
-    """BM25Okapi по фрагментам одного корпуса. Реализует FragmentIndex.search."""
+    """BM25Okapi по фрагментам одного корпуса. Имя датасета задаётся в конструкторе."""
 
     def __init__(self, dataset_name: str, data_dir: Path | None = None) -> None:
         self.corpus_id = _validate_dataset_name(dataset_name)
@@ -108,8 +108,8 @@ class Bm25Index:
     def chunk_count(self) -> int:
         return len(self._chunks)
 
-    def search(self, corpus_id: str, query: str, *, limit: int) -> Sequence[Fragment]:
-        if corpus_id != self.corpus_id or limit <= 0 or self._bm25 is None:
+    def search(self, query: str, *, limit: int) -> Sequence[Fragment]:
+        if limit <= 0 or self._bm25 is None:
             return []
         query_tokens = tokenize(query)
         if not query_tokens:
@@ -128,10 +128,8 @@ class Bm25Index:
             for score, index in ranked[:limit]
         ]
 
-    def retrieve(
-        self, corpus_id: str, query: str, *, limit: int | None = None
-    ) -> Sequence[Fragment]:
-        return self.search(corpus_id, query, limit=_DEFAULT_LIMIT if limit is None else limit)
+    def retrieve(self, query: str, *, limit: int | None = None) -> Sequence[Fragment]:
+        return self.search(query, limit=_DEFAULT_LIMIT if limit is None else limit)
 
 
 def _fragment(corpus_id: str, chunk: _Chunk, score: float) -> Fragment:

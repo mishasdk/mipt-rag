@@ -70,7 +70,7 @@ def test_table_phrase_is_found_and_title_stays_out_of_fragment(tmp_path: Path):
     index = Bm25Index("lab", data_dir=data_dir)
     assert (data_dir / "lab" / "documents" / "note.docx").is_file()
     assert not (data_dir / "lab.zip").exists()
-    found = index.search("lab", "кварцит", limit=5)
+    found = index.search("кварцит", limit=5)
     assert found
     top = found[0]
     assert top.source.filename == "note.docx"
@@ -81,12 +81,12 @@ def test_table_phrase_is_found_and_title_stays_out_of_fragment(tmp_path: Path):
     assert "стр. 3" in top.source.locator
     assert " | " in top.text
 
-    by_title = index.search("lab", "зеленчук", limit=3)
+    by_title = index.search("зеленчук", limit=3)
     assert by_title
     assert "зеленчук" not in by_title[0].text.lower()
+    assert by_title[0].source.corpus_id == "lab"
 
-    assert index.search("other", "кварцит", limit=5) == []
-    assert index.search("lab", "   ", limit=5) == []
+    assert index.search("   ", limit=5) == []
 
 
 def test_long_table_repeats_header():
@@ -167,7 +167,7 @@ def test_eval_retrieval(dataset_index: Bm25Index, capsys: pytest.CaptureFixture[
         if not expected:
             continue
         found: list[str] = []
-        for fragment in dataset_index.search(CORPUS_ID, question["question"], limit=5):
+        for fragment in dataset_index.search(question["question"], limit=5):
             doc_id = fragment.source.document_id
             if doc_id not in found:
                 found.append(doc_id)

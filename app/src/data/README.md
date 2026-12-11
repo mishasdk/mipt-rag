@@ -1,8 +1,7 @@
 # Лексический поиск BM25 (`src.data`)
 
 `Bm25Index` строит в памяти индекс по каталогу docx и возвращает фрагменты
-`Fragment`. PostgreSQL не нужен. Класс реализует `FragmentIndex.search` и
-`RagRetriever.retrieve`, поэтому его можно отдать в модуль «Поиск и ответы».
+`Fragment`. PostgreSQL не нужен. Имя датасета задаётся один раз, в конструкторе.
 
 ## Что запустить
 
@@ -44,7 +43,7 @@ PYTHONPATH=app python
 from src.data.baseline import Bm25Index
 
 index = Bm25Index("Dataset_A")
-fragments = index.search("Dataset_A", "в какие дни выплачивается заработная плата", limit=5)
+fragments = index.search("в какие дни выплачивается заработная плата", limit=5)
 
 for fragment in fragments:
     source = fragment.source
@@ -52,11 +51,10 @@ for fragment in fragments:
     print(fragment.text[:400])
 ```
 
-`corpus_id` совпадает с `dataset_name`. В `search` нужно передать то же имя.
-Чужой идентификатор, пустой запрос и запрос без известных слов дают `[]`.
+Пустой запрос и запрос без известных слов дают `[]`. В `Fragment.source.corpus_id`
+записывается имя датасета из конструктора.
 
-`retrieve(corpus_id, query)` делает то же самое и подставляет `limit=5`,
-если лимит не передан. Этот метод ждёт модуль поиска.
+`retrieve(query)` делает то же самое и подставляет `limit=5`, если лимит не передан.
 
 У фрагмента:
 

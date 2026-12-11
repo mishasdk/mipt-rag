@@ -27,7 +27,7 @@ def main() -> None:
     print(f"Корпус: {index.corpus_id}")
     print(f"Каталог: {index.dataset_dir}")
     print(f"Фрагментов в индексе: {index.chunk_count}\n")
-    fragments = index.retrieve(index.corpus_id, args.question, limit=args.limit)
+    fragments = index.search(args.question, limit=args.limit)
     if not fragments:
         print("Ничего не найдено.")
         return
