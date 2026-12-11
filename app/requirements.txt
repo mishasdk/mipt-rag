@@ -1,5 +1,11 @@
 fastapi==0.136.1
+pydantic==2.14.4
+python-dotenv==1.2.4
+python-multipart==0.0.34
 uvicorn==0.46.0
 
 # FastAPI TestClient in notebooks/api/notebook.ipynb
 httpx==0.28.1
+
+# tests/
+pytest==9.2.0

@@ -1,0 +1,48 @@
+from typing import Annotated, Protocol, runtime_checkable
+
+from fastapi import Depends, HTTPException, Request
+
+from ..data import CorpusManager, Document
+from ..search import SearchAgent
+
+
+def get_manager(request: Request) -> CorpusManager:
+    manager = request.app.state.corpus_manager
+    if manager is None:
+        raise HTTPException(503, "Модуль корпусов не подключён")
+
+    return manager
+
+
+def get_agent(request: Request) -> SearchAgent:
+    agent = request.app.state.search_agent
+    if agent is None:
+        raise HTTPException(503, "Модуль поиска не подключён")
+
+    return agent
+
+
+Manager = Annotated[CorpusManager, Depends(get_manager)]
+Agent = Annotated[SearchAgent, Depends(get_agent)]
+
+
+@runtime_checkable
+class DocumentFileManager(CorpusManager, Protocol):
+    """Расширение для работы с отдельными файлами через HTTP API."""
+
+    def add_document(self, corpus_id: str, filename: str, content: bytes) -> Document: ...
+    def read_document(self, corpus_id: str, document_id: str) -> bytes: ...
+    def replace_document(
+        self, corpus_id: str, document_id: str, filename: str, content: bytes
+    ) -> Document: ...
+    def delete_document(self, corpus_id: str, document_id: str) -> None: ...
+
+
+def get_file_manager(manager: Manager) -> DocumentFileManager:
+    if not isinstance(manager, DocumentFileManager):
+        raise HTTPException(503, "Модуль операций с отдельными файлами не подключён")
+
+    return manager
+
+
+FileManager = Annotated[DocumentFileManager, Depends(get_file_manager)]
