@@ -1,7 +1,7 @@
 import argparse
 import json
 
-from http.client import HTTPException  # Учитываем обрывы HTTP-ответа.
+from http.client import HTTPException
 from pathlib import Path
 from time import perf_counter  # Измеряем длительность монотонным таймером.
 from typing import Any
@@ -148,7 +148,7 @@ def summarize(rows: EvaluationRows) -> EvaluationSummary:
     } 
 
 
-# NB! Отправляем вопрос в /ask и измеряем время, чтобы получить запись прогона.
+# Отправляем вопрос в /ask и измеряем время, чтобы получить запись прогона.
 def request_ask(ask_url: str, question: JsonRecord) -> JsonRecord:
     """Отправляет один вопрос в /ask и измеряет задержку на стороне клиента.
 
@@ -164,68 +164,66 @@ def request_ask(ask_url: str, question: JsonRecord) -> JsonRecord:
         KeyError: В записи отсутствует `id`, `question` или `mode`.
         ValueError: Адрес непригоден для создания объекта HTTP-запроса.
     """
-    payload = {  # Собираем только поля запроса, предусмотренные контрактом.
-        "question": question["question"],  # Передаем исходный текст из gold.
-        "mode": question["mode"],  # Сохраняем режим поиска этого вопроса.
-        "top_k": RETRIEVED_LIMIT,  # Просим пять фрагментов для оценки @5.
-    }  # Запрос собран, теперь его можно закодировать в JSON.
-    request = Request(  # Собираем HTTP-запрос для одного вопроса.
-        ask_url,  # Используем адрес /ask, заданный для этого прогона.
-        # Кодируем текст вопроса в UTF-8 для передачи по HTTP.
+    # Собираем только поля запроса, предусмотренные контрактом.
+    payload = {
+        "question": question["question"],  # Исходный текст из gold.
+        "mode": question["mode"],  # Режим поиска 
+        "top_k": RETRIEVED_LIMIT, 
+    } 
+
+    # Собираем HTTP-запрос для одного вопроса
+    request = Request(
+        ask_url, 
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},  # Объявляем формат тела.
-        method="POST",  # Вызываем /ask с телом запроса.
-    )  # Запрос готов к отправке.
-    started = perf_counter()  # Отсчитываем время непосредственно перед сетью.
-    try:  # Превращаем сбой одного вызова в запись и продолжаем прогон.
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    ) 
+    started = perf_counter()
+    try:
         # Закрываем соединение после чтения, включая случай ошибки.
         with urlopen(request, timeout=ASK_TIMEOUT_SECONDS) as response:
-            body = response.read()  # Считываем тело до закрытия соединения.
-        record = json.loads(body)  # Разбираем полученный JSON для проверки полей.
+            body = response.read()
+        record = json.loads(body) 
         # Перечисляем поля, которые сервер обязан вернуть по контракту.
         required = {"status", "answer", "sources", "retrieved", "external_source"}
-        # Сверяем обязательные поля перед сохранением ответа.
+        
         if not isinstance(record, dict) or not required.issubset(record):
-            # Записываем сбой вместо неполной строки, которую нельзя оценить.
             raise ValueError("В ответе /ask отсутствуют обязательные поля")
-        # Оценщику нужны строковый ключ статуса и список ранжированных фрагментов.
+
         if (
-            not isinstance(record["status"], str)  # Статус нужен для сводки.
-            or not isinstance(record["retrieved"], list)  # Список нужен для @5.
-        ):  # При нарушении любого условия сохраняем ошибку схемы.
-            # Указываем причину в записи о сбое.
+            not isinstance(record["status"], str)
+            or not isinstance(record["retrieved"], list)
+        ):  
             raise ValueError("Некорректный тип status или retrieved в ответе /ask")
         for item in record["retrieved"][:RETRIEVED_LIMIT]:  # Проверяем позиции для @5.
-            # Тип источника нужен, чтобы выбрать локальные фрагменты.
             if not isinstance(item, dict) or not isinstance(item.get("source_type"), str):
-                # Объясняем, почему фрагмент нельзя отнести к источнику.
                 raise ValueError("В элементе retrieved нужен строковый source_type")
-            # У локального фрагмента нужен ID для сравнения с эталоном.
             if item["source_type"] == "local" and not isinstance(item.get("doc_id"), str):
-                # Объясняем, почему фрагмент нельзя сопоставить с эталоном.
                 raise ValueError("В локальном элементе retrieved нужен строковый doc_id")
-    except (OSError, HTTPException, ValueError) as error:  # Сеть, HTTP или формат ответа.
-        record = {  # Формируем запись, которую оценщик учтет как технический сбой.
-            "status": "error",  # Статус позволяет посчитать сбои в сводке.
-            "answer": "",  # Текст ответа получить не удалось.
-            "sources": [],  # Источники ответа недоступны.
-            "retrieved": [],  # Данных о найденных фрагментах нет.
-            "external_source": {  # Фиксируем, что клиент не получил внешних данных.
-                "used": False,  # В этой записи нет результата внешнего источника.
-                "status": (  # Выбираем отметку по запрошенному режиму.
-                    "disabled"  # В локальном режиме источник выключен.
-                    if question["mode"] == "local_only"  # Проверяем режим gold.
-                    else "unavailable"  # При внешнем режиме результат недоступен.
-                ),  # Добавляем отметку в описание технического сбоя.
-            },  # Сохраняем структуру поля для совместимости с форматом /ask.
-            "error": str(error),  # Оставляем причину для разбора сбоя.
-        }  # Запись о сбое готова к добавлению метаданных.
+
+    # Сеть, HTTP или формат ответа.
+    except (OSError, HTTPException, ValueError) as error:  
+        record = {
+            "status": "error",
+            "answer": "",
+            "sources": [],
+            "retrieved": [],
+            "external_source": {
+                "used": False,
+                "status": (
+                    "disabled"
+                    if question["mode"] == "local_only"
+                    else "unavailable"
+                ),
+            },
+            "error": str(error),
+        }
+        
     elapsed_ms = round((perf_counter() - started) * 1000, 3)  # Секунды в мс.
-    # Дополняем ответ метаданными клиента и связываем его с gold.
     return {**record, "id": question["id"], "latency_ms": elapsed_ms}
 
 
-# NB! Записываем результаты в порядке gold, чтобы затем пересчитать оценку из JSONL.
+# Записываем результаты в порядке gold, чтобы затем пересчитать оценку из JSONL.
 def run_http(gold: RecordsById, ask_url: str, output: Path) -> None:
     """Записывает результат каждого HTTP-вызова в новую строку JSONL.
 
@@ -243,15 +241,13 @@ def run_http(gold: RecordsById, ask_url: str, output: Path) -> None:
         KeyError: В записи gold пропущено поле, нужное для прогона.
         ValueError: Адрес непригоден для создания объекта HTTP-запроса.
     """
-    with output.open("x", encoding="utf-8") as stream:  # Создаем новый файл прогона.
-        for question in gold.values():  # Сохраняем исходный порядок вопросов.
-            record = request_ask(ask_url, question)  # Получаем ответ или запись о сбое.
-            # Записываем один JSON-объект на строку для повторного расчета.
+    # Создаем новый файл прогона.
+    with output.open("x", encoding="utf-8") as stream: 
+        for question in gold.values():
+            record = request_ask(ask_url, question)
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-            stream.flush()  # Сохраняем завершенные строки при остановке прогона.
+            stream.flush()
 
-
-# NB! Выбираем сохраненный или HTTP-прогон, чтобы вывести сводку тем же оценщиком.
 def main() -> None:
     """Разбирает аргументы командной строки и печатает сводку оценки.
 
@@ -268,28 +264,24 @@ def main() -> None:
         ValueError: Входные данные или адрес прогона не прошли проверку.
         KeyError: В данных пропущено поле, нужное для запроса или оценки.
     """
-    # Описание, которое CLI покажет в справке.
     parser = argparse.ArgumentParser(description="Оценка прогона RAG")
-    parser.add_argument("gold", type=Path)  # Разметка заказчика.
-    # Используем тот же позиционный путь для чтения или нового файла прогона.
+    parser.add_argument("gold", type=Path)
     parser.add_argument("responses", type=Path, help="JSONL ответов")
-    # Включаем HTTP-режим только при явной передаче адреса.
     parser.add_argument("--ask-url", help="Адрес /ask. Создает новый JSONL")
-    args = parser.parse_args()  # Разбираю пути из командной строки.
+    args = parser.parse_args() 
 
-    gold = load_jsonl(args.gold)  # Проверяем gold до сетевых вызовов.
-    if args.ask_url is not None:  # Без флага читаем прежний файл ответов.
-        url = urlsplit(args.ask_url)  # Отделяем схему и адрес для проверки.
-        # Пустой хост или другая схема означают ошибку аргумента.
+    gold = load_jsonl(args.gold)
+    if args.ask_url is not None:
+        url = urlsplit(args.ask_url)
+        
         if url.scheme not in {"http", "https"} or not url.hostname:
-            # Показываем ошибку аргумента до создания файла.
             parser.error("--ask-url должен быть полным адресом HTTP или HTTPS")
-        run_http(gold, args.ask_url, args.responses)  # Пишем ответы до оценки.
+        run_http(gold, args.ask_url, args.responses)
 
-    # Связываю gold с прогоном перед расчетом итогов.
-    rows = evaluate(gold, load_jsonl(args.responses))  # Общий расчет метрик.
-    print(json.dumps(summarize(rows), ensure_ascii=False, indent=2))  # Вывожу сводку в JSON.
+    # Общий расчет метрик.
+    rows = evaluate(gold, load_jsonl(args.responses))  
+    print(json.dumps(summarize(rows), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
-    main()  # Запускаю оценку с параметрами командной строки.
+    main() 
