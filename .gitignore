@@ -2,6 +2,10 @@
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+.pytest_cache
+.env
+.env.*
+!.env.example
 
 # macOS system files
 .DS_Store
@@ -11,3 +15,12 @@ __pycache__/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+*.docx
+notebooks/data/data/Dataset_A/manifest.jsonl
+notebooks/data/data/Dataset_A/README.md
+
+# Корпусы данных для обучения
+!data/Dataset_A.zip
+# Распакованные корпуса. Источник — zip рядом, например data/Dataset_A.zip.
+data/Dataset_*/
