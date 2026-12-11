@@ -1,12 +1,14 @@
 """Лексический BM25 по фрагментам корпуса.
 
-Индекс строится в памяти из каталога `documents/*.docx` и необязательного
+Индекс строится по имени датасета: zip `data/{dataset_name}.zip` распаковывается
+в каталог `data` и удаляется. Затем читаются `documents/*.docx` и необязательный
 `manifest.jsonl`. Название документа попадает в текст для поиска, но не в
 `Fragment.text`.
 """
 
 import json
 import re
+import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,12 +63,44 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+def default_data_dir() -> Path:
+    """Каталог `data` в корне репозитория."""
+    return Path(__file__).resolve().parents[3] / "data"
+
+
+def prepare_dataset(dataset_name: str, data_dir: Path | None = None) -> Path:
+    """Распаковывает `data/{dataset_name}.zip` в `data` и возвращает каталог корпуса.
+
+    После успешной распаковки архив удаляется. Если документы уже на диске и
+    не старше zip, повторно он не распаковывается, но оставшийся файл тоже удаляется.
+    """
+    name = _validate_dataset_name(dataset_name)
+    root = Path(data_dir) if data_dir is not None else default_data_dir()
+    dataset_dir = root / name
+    archive = root / f"{name}.zip"
+    documents = dataset_dir / "documents"
+    extracted = documents.is_dir() and any(documents.glob("*.docx"))
+    if extracted and (not archive.is_file() or archive.stat().st_mtime <= documents.stat().st_mtime):
+        _remove_archive(archive)
+        return dataset_dir
+    if not archive.is_file():
+        raise FileNotFoundError(f"Нет архива {archive} и каталога {documents}")
+    destination = root if _zip_contains_dataset_dir(archive, name) else dataset_dir
+    destination.mkdir(parents=True, exist_ok=True)
+    _extract_zip(archive, destination)
+    if not documents.is_dir():
+        raise FileNotFoundError(f"В архиве {archive} нет каталога documents")
+    _remove_archive(archive)
+    return dataset_dir
+
+
 class Bm25Index:
     """BM25Okapi по фрагментам одного корпуса. Реализует FragmentIndex.search."""
 
-    def __init__(self, dataset_dir: Path, corpus_id: str) -> None:
-        self.corpus_id = corpus_id
-        self._chunks = _load_chunks(Path(dataset_dir))
+    def __init__(self, dataset_name: str, data_dir: Path | None = None) -> None:
+        self.corpus_id = _validate_dataset_name(dataset_name)
+        self.dataset_dir = prepare_dataset(self.corpus_id, data_dir)
+        self._chunks = _load_chunks(self.dataset_dir)
         tokenized = [tokenize(chunk.search_text) for chunk in self._chunks]
         self._bm25 = BM25Okapi(tokenized, k1=_K1, b=_B) if any(tokenized) else None
 
@@ -139,6 +173,44 @@ def _load_chunks(dataset_dir: Path) -> list[_Chunk]:
                 )
             )
     return chunks
+
+
+def _validate_dataset_name(dataset_name: str) -> str:
+    name = dataset_name.strip()
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise ValueError(f"Некорректное имя датасета: {dataset_name!r}")
+    return name
+
+
+def _zip_contains_dataset_dir(archive: Path, dataset_name: str) -> bool:
+    prefix = f"{dataset_name}/"
+    with zipfile.ZipFile(archive) as zipped:
+        return any(info.filename == prefix or info.filename.startswith(prefix) for info in zipped.infolist())
+
+
+def _remove_archive(archive: Path) -> None:
+    if archive.is_file():
+        archive.unlink()
+
+
+def _extract_zip(archive: Path, destination: Path) -> None:
+    root = destination.resolve()
+    with zipfile.ZipFile(archive) as zipped:
+        for info in zipped.infolist():
+            relative = Path(info.filename)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"Небезопасный путь в архиве: {info.filename}")
+            if any(part == "__MACOSX" or part.startswith(".") or part.startswith("~$") for part in relative.parts):
+                continue
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError(f"Небезопасный путь в архиве: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zipped.open(info) as source, target.open("wb") as output:
+                output.write(source.read())
 
 
 def _document_paths(dataset_dir: Path) -> list[Path]:

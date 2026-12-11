@@ -1,9 +1,9 @@
-"""Демо лексического BM25 по Dataset A: только найденные фрагменты, без ответа модели.
+"""Демо лексического BM25: только найденные фрагменты, без ответа модели.
 
-Запуск из корня репозитория:
+Запуск из корня репозитория. Zip `data/{dataset_name}.zip` распаковывается в `data` и удаляется.
 
     python app/src/data/demo.py "В какие дни выплачивается заработная плата?"
-    python app/src/data/demo.py --dataset notebooks/data/data/Dataset_A "Сколько дней ежегодного отпуска?"
+    python app/src/data/demo.py --dataset-name Dataset_A "Сколько дней ежегодного отпуска?"
 """
 
 import argparse
@@ -16,23 +16,18 @@ sys.path.insert(0, str(ROOT / "app"))
 from src.data.baseline import Bm25Index  # noqa: E402
 
 
-def default_dataset() -> Path:
-    primary = ROOT / "data" / "Dataset_A"
-    if (primary / "documents").is_dir():
-        return primary
-    return ROOT / "notebooks" / "data" / "data" / "Dataset_A"
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("question")
-    parser.add_argument("--dataset", default=str(default_dataset()))
+    parser.add_argument("--dataset-name", default="Dataset_A")
     parser.add_argument("--limit", type=int, default=5)
     args = parser.parse_args()
 
-    index = Bm25Index(Path(args.dataset), "demo")
+    index = Bm25Index(args.dataset_name)
+    print(f"Корпус: {index.corpus_id}")
+    print(f"Каталог: {index.dataset_dir}")
     print(f"Фрагментов в индексе: {index.chunk_count}\n")
-    fragments = index.retrieve("demo", args.question, limit=args.limit)
+    fragments = index.retrieve(index.corpus_id, args.question, limit=args.limit)
     if not fragments:
         print("Ничего не найдено.")
         return

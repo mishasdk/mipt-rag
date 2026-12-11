@@ -1,22 +1,23 @@
 """BM25 по docx: леммы, таблицы и замер на контрольных вопросах Dataset A."""
 
 import json
+import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
 from docx import Document
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "app"))
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "app"))
 
 from src.data.baseline import Bm25Index, lemma  # noqa: E402
 from src.data.chunker import chunk_blocks  # noqa: E402
 from src.data.parsers import ParsedBlock  # noqa: E402
 
-DATASET = ROOT / "notebooks" / "data" / "data" / "Dataset_A"
-QUESTIONS = ROOT / "data" / "eval" / "eval_questions_A.jsonl"
-CORPUS_ID = "dataset-a"
+QUESTIONS = REPO / "data" / "eval" / "eval_questions_A.jsonl"
+CORPUS_ID = "Dataset_A"
 
 
 def test_inflected_payout_forms_share_lemma():
@@ -26,9 +27,18 @@ def test_inflected_payout_forms_share_lemma():
     assert lemma("выплачивается") == lemma("выплачиваться")
 
 
+def _zip_dataset(data_dir: Path, dataset_name: str, source: Path) -> None:
+    archive = data_dir / f"{dataset_name}.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        for path in source.rglob("*"):
+            if path.is_file():
+                zipped.write(path, Path(dataset_name) / path.relative_to(source))
+
+
 def test_table_phrase_is_found_and_title_stays_out_of_fragment(tmp_path: Path):
-    documents = tmp_path / "documents"
-    documents.mkdir()
+    source = tmp_path / "source"
+    documents = source / "documents"
+    documents.mkdir(parents=True)
     path = documents / "note.docx"
     document = Document()
     document.add_paragraph("[страница 3]")
@@ -45,7 +55,7 @@ def test_table_phrase_is_found_and_title_stays_out_of_fragment(tmp_path: Path):
         filler = Document()
         filler.add_paragraph(text)
         filler.save(documents / name)
-    (tmp_path / "manifest.jsonl").write_text(
+    (source / "manifest.jsonl").write_text(
         json.dumps({"id": "note", "title": "Уникальное название зеленчук"}, ensure_ascii=False)
         + "\n",
         encoding="utf-8",
@@ -54,7 +64,12 @@ def test_table_phrase_is_found_and_title_stays_out_of_fragment(tmp_path: Path):
     saved = Document(path)
     assert all("кварцит" not in paragraph.text.lower() for paragraph in saved.paragraphs)
 
-    index = Bm25Index(tmp_path, "lab")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _zip_dataset(data_dir, "lab", source)
+    index = Bm25Index("lab", data_dir=data_dir)
+    assert (data_dir / "lab" / "documents" / "note.docx").is_file()
+    assert not (data_dir / "lab.zip").exists()
     found = index.search("lab", "кварцит", limit=5)
     assert found
     top = found[0]
@@ -116,11 +131,28 @@ def _questions() -> list[dict]:
     return rows
 
 
+def test_unsafe_zip_path_is_rejected(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    archive = data_dir / "lab.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("../outside.txt", "secret")
+    with pytest.raises(ValueError, match="Небезопасный путь"):
+        Bm25Index("lab", data_dir=data_dir)
+    assert archive.is_file()
+
+
 @pytest.fixture(scope="module")
-def dataset_index() -> Bm25Index:
-    if not (DATASET / "documents").is_dir():
-        pytest.skip("Dataset A не распакован")
-    return Bm25Index(DATASET, CORPUS_ID)
+def dataset_index(tmp_path_factory: pytest.TempPathFactory) -> Bm25Index:
+    archive = REPO / "data" / f"{CORPUS_ID}.zip"
+    unpacked = REPO / "data" / CORPUS_ID / "documents"
+    if archive.is_file():
+        data_dir = tmp_path_factory.mktemp("data")
+        shutil.copy(archive, data_dir / archive.name)
+        return Bm25Index(CORPUS_ID, data_dir=data_dir)
+    if unpacked.is_dir() and any(unpacked.glob("*.docx")):
+        return Bm25Index(CORPUS_ID)
+    pytest.skip("Нет data/Dataset_A.zip и распакованного корпуса")
 
 
 def test_eval_retrieval(dataset_index: Bm25Index, capsys: pytest.CaptureFixture[str]):

@@ -15,10 +15,9 @@ pip install -r app/requirements.txt
 Для BM25 из этого файла нужны `python-docx`, `rank-bm25`, `pymorphy3` и
 `pymorphy3-dicts-ru`.
 
-Корпус — каталог с подкаталогом `documents/*.docx` и необязательным
-`manifest.jsonl` рядом. Распакованный Dataset A лежит в
-`notebooks/data/data/Dataset_A`. Если рядом есть `data/Dataset_A/documents`,
-демо возьмёт его.
+Корпус задаётся именем датасета. Архив `data/{dataset_name}.zip` распаковывается
+в каталог `data` и после этого удаляется. Для `Dataset_A` документы остаются
+в `data/Dataset_A/documents`.
 
 Проверка парсера, таблиц и замер по контрольным вопросам:
 
@@ -30,7 +29,7 @@ python -m pytest app/tests/test_bm25.py
 
 ```bash
 python app/src/data/demo.py "В какие дни выплачивается заработная плата?"
-python app/src/data/demo.py --dataset notebooks/data/data/Dataset_A "Сколько дней ежегодного отпуска?"
+python app/src/data/demo.py --dataset-name Dataset_A "Сколько дней ежегодного отпуска?"
 ```
 
 ## Как вызвать из кода
@@ -42,12 +41,10 @@ PYTHONPATH=app python
 ```
 
 ```python
-from pathlib import Path
-
 from src.data.baseline import Bm25Index
 
-index = Bm25Index(Path("notebooks/data/data/Dataset_A"), corpus_id="dataset-a")
-fragments = index.search("dataset-a", "в какие дни выплачивается заработная плата", limit=5)
+index = Bm25Index("Dataset_A")
+fragments = index.search("Dataset_A", "в какие дни выплачивается заработная плата", limit=5)
 
 for fragment in fragments:
     source = fragment.source
@@ -55,7 +52,7 @@ for fragment in fragments:
     print(fragment.text[:400])
 ```
 
-`corpus_id` в `search` должен совпадать с тем, что передан в конструктор.
+`corpus_id` совпадает с `dataset_name`. В `search` нужно передать то же имя.
 Чужой идентификатор, пустой запрос и запрос без известных слов дают `[]`.
 
 `retrieve(corpus_id, query)` делает то же самое и подставляет `limit=5`,
