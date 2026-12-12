@@ -249,3 +249,133 @@ def test_retriever_gets_corpus_and_limit():
     agent = RagSearchAgent(retriever, FakeLLM({}), settings=AgentSettings(local_top_k=7))
     agent.query(SearchRequest("вопрос", "corpus-42"))
     assert retriever.calls == [("corpus-42", "вопрос", 7)]
+
+
+def test_partial_local_answer_is_returned_when_external_disabled():
+    partial = {
+        "answerable": True,
+        "complete": False,
+        "claims": [{"text": "Отпуск составляет 28 дней.", "sources": ["L1"]}],
+    }
+    external = wiki()
+    response = ask(make_agent(FakeLLM(partial), external), allow_external=False)
+    assert not response.refused
+    assert response.message == "Отпуск составляет 28 дней."
+    assert external.queries == []
+
+
+def test_partial_local_answer_goes_to_external_and_combines():
+    partial = {
+        "answerable": True,
+        "complete": False,
+        "claims": [{"text": "Отпуск — 28 дней.", "sources": ["L1"]}],
+    }
+    combined = {
+        "answerable": True,
+        "complete": True,
+        "claims": [
+            {"text": "Отпуск — 28 дней.", "sources": ["L1"]},
+            {"text": "Факт из вики.", "sources": ["W1"]},
+        ],
+    }
+    external = wiki()
+    llm = FakeLLM([partial, combined])
+    response = ask(make_agent(llm, external), allow_external=True)
+
+    assert not response.refused
+    assert external.queries == ["ключевые слова"]
+    assert len(llm.answer_calls) == 2
+    assert {c.source for c in response.citations} == {LOC_1, WIKI}
+
+
+def test_partial_local_answer_is_preserved_when_external_fails():
+    partial = {
+        "answerable": True,
+        "complete": False,
+        "claims": [{"text": "Отпуск — 28 дней.", "sources": ["L1"]}],
+    }
+    external = FakeExternal(ConnectionError("wiki down"))
+    response = ask(make_agent(FakeLLM(partial), external), allow_external=True)
+
+    assert not response.refused
+    assert response.message == "Отпуск — 28 дней."
+    assert response.citations[0].source == LOC_1
+
+
+def test_multi_query_external_interleaves_and_deduplicates():
+    w_tcp = WebSource("https://ru.wikipedia.org/wiki/TCP", "TCP")
+    w_udp = WebSource("https://ru.wikipedia.org/wiki/UDP", "UDP")
+    w_ip = WebSource("https://ru.wikipedia.org/wiki/TCP/IP", "TCP/IP")
+
+    class MultiWiki:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query, *, limit):
+            self.queries.append(query)
+            if query == "TCP":
+                return [ExternalFragment("TCP текст.", w_tcp), ExternalFragment("IP текст.", w_ip)]
+            if query == "UDP":
+                return [ExternalFragment("UDP текст.", w_udp), ExternalFragment("IP текст.", w_ip)]
+            return []
+
+    external = MultiWiki()
+    llm = FakeLLM(
+        [
+            NO_ANSWER,
+            {
+                "answerable": True,
+                "complete": True,
+                "claims": [
+                    {"text": "TCP с соединением.", "sources": ["W1"]},
+                    {"text": "UDP без соединения.", "sources": ["W2"]},
+                ],
+            },
+        ],
+        rewrite="- TCP\n2. «UDP»\n",
+    )
+    response = ask(make_agent(llm, external), allow_external=True)
+
+    assert external.queries == ["TCP", "UDP"]
+    assert not response.refused
+    assert [c.source for c in response.citations] == [w_tcp, w_udp]
+
+
+def test_inline_source_tags_stripped_and_missing_periods_added():
+    llm = FakeLLM(
+        {
+            "answerable": True,
+            "complete": True,
+            "claims": [
+                {"text": "Выплата 15 числа (L1)", "sources": ["L1"]},
+                {"text": "При совпадении с выходным — накануне [L2, L1].", "sources": ["L2"]},
+            ],
+        }
+    )
+    response = ask(make_agent(llm))
+    assert response.message == "Выплата 15 числа. При совпадении с выходным — накануне."
+    assert response.citations[0].claim == "Выплата 15 числа"
+    assert response.citations[1].claim == "При совпадении с выходным — накануне."
+
+
+def test_meta_refusal_claims_become_refusal():
+    llm = FakeLLM(
+        {
+            "answerable": True,
+            "complete": False,
+            "claims": [
+                {
+                    "text": "В предоставленных источниках не указано, как оформить автомобиль.",
+                    "sources": ["L1"],
+                },
+                {
+                    "text": "Размер компенсации не указан в источниках.",
+                    "sources": ["L2"],
+                },
+            ],
+        }
+    )
+    response = ask(make_agent(llm))
+    assert response.refused
+    assert response.message == REFUSAL_MESSAGE
+    assert response.citations == ()

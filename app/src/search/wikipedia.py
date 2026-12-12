@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_SHORT_INTRO_CHARS = 600
+_MAX_EXTENDED_FETCHES = 2
+_MEDIAWIKI_MAX_EXCHARS = 1200
 
 
 class ExternalSourceError(RuntimeError):
@@ -29,6 +32,20 @@ class ExternalSourceError(RuntimeError):
 
 def _strip_html(text: str) -> str:
     return " ".join(html.unescape(_TAG_RE.sub("", text)).split())
+
+
+def _parse_extract_pages(data: dict) -> dict[str, str]:
+    query = data.get("query", {})
+    # Если заголовок нормализован или был редиректом, сопоставляем с исходным.
+    aliases: dict[str, str] = {}
+    for item in query.get("normalized", []) + query.get("redirects", []):
+        aliases[item["to"]] = aliases.get(item["from"], item["from"])
+    result: dict[str, str] = {}
+    for page in query.get("pages", []):
+        extract = " ".join((page.get("extract") or "").split())
+        if extract:
+            result[aliases.get(page["title"], page["title"])] = extract
+    return result
 
 
 class WikipediaSearch:
@@ -85,17 +102,39 @@ class WikipediaSearch:
             logger.warning("Wikipedia extracts unavailable, using excerpts: %s", exc)
             return {}
 
-        query = data.get("query", {})
-        # Если заголовок нормализован или был редиректом, сопоставляем с исходным.
-        aliases: dict[str, str] = {}
-        for item in query.get("normalized", []) + query.get("redirects", []):
-            aliases[item["to"]] = aliases.get(item["from"], item["from"])
-        result: dict[str, str] = {}
-        for page in query.get("pages", []):
-            extract = " ".join((page.get("extract") or "").split())
-            if extract:
-                result[aliases.get(page["title"], page["title"])] = extract
+        result = _parse_extract_pages(data)
+
+        # Если вступление статьи слишком короткое (факты начинаются в первом разделе),
+        # добираем начало основного текста (до 1200 символов) одиночным запросом.
+        short_titles = [
+            title for title in titles if 0 < len(result.get(title, "")) < _SHORT_INTRO_CHARS
+        ][:_MAX_EXTENDED_FETCHES]
+        for title in short_titles:
+            extended = self._fetch_extended_extract(title)
+            if len(extended) > len(result.get(title, "")):
+                result[title] = extended
         return result
+
+    def _fetch_extended_extract(self, title: str) -> str:
+        exchars = min(self._settings.extract_chars, _MEDIAWIKI_MAX_EXCHARS)
+        try:
+            data = self._get(
+                f"{self._settings.base_url}/w/api.php",
+                {
+                    "action": "query",
+                    "prop": "extracts",
+                    "exchars": exchars,
+                    "explaintext": 1,
+                    "redirects": 1,
+                    "titles": title,
+                    "format": "json",
+                    "formatversion": 2,
+                },
+            )
+        except ExternalSourceError as exc:
+            logger.warning("Wikipedia extended extract unavailable for %r: %s", title, exc)
+            return ""
+        return _parse_extract_pages(data).get(title, "")
 
     def _get(self, url: str, params: dict) -> dict:
         attempts = self._settings.retries + 1
