@@ -82,3 +82,34 @@ def test_retries_then_raises_on_outage():
 def test_retries_on_429_then_succeeds():
     responses = iter([httpx.Response(429), httpx.Response(200, json={"pages": []})])
     assert make(lambda r: next(responses), retries=1).search("q", limit=1) == []
+
+
+def test_short_intro_fetches_extended_extract():
+    def handler(request):
+        if request.url.path.endswith("/search/page"):
+            return httpx.Response(
+                200,
+                json={"pages": [{"key": "OpenVPN", "title": "OpenVPN", "excerpt": "VPN"}]},
+            )
+        if "exintro" in request.url.params:
+            return httpx.Response(
+                200,
+                json={"query": {"pages": [{"title": "OpenVPN", "extract": "Короткое вступление."}]}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "query": {
+                    "pages": [
+                        {
+                            "title": "OpenVPN",
+                            "extract": "Короткое вступление. Для шифрования используется библиотека OpenSSL.",
+                        }
+                    ]
+                }
+            },
+        )
+
+    result = make(handler).search("OpenVPN", limit=1)
+    assert len(result) == 1
+    assert "OpenSSL" in result[0].text
