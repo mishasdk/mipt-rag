@@ -6,6 +6,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+runs/
 
 # macOS system files
 .DS_Store
@@ -17,3 +18,10 @@ ehthumbs.db
 Thumbs.db
 
 *.docx
+notebooks/data/data/Dataset_A/manifest.jsonl
+notebooks/data/data/Dataset_A/README.md
+
+# Корпусы данных для обучения
+!data/Dataset_A.zip
+# Распакованные корпуса. Источник — zip рядом, например data/Dataset_A.zip.
+data/Dataset_*/
