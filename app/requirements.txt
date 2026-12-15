@@ -10,6 +10,11 @@ httpx==0.28.1
 # tests/
 pytest==9.2.0
 
+# PostgreSQL + pgvector
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+pgvector==0.5.1
+
 # лексический индекс docx
 python-docx==1.2.0
 rank-bm25==0.2.2
