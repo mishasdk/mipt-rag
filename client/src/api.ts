@@ -16,6 +16,11 @@ export interface IndexReport {
   failures: { filename: string; reason: string }[];
 }
 
+export interface IngestProgress {
+  processed: number;
+  total: number;
+}
+
 type Source =
   | {
       corpus_id: string;
@@ -88,15 +93,40 @@ export const api = {
       await request(documentsPath(corpusId), { method: 'POST', body })
     ).json();
   },
-  async uploadArchive(corpusId: string, file: File): Promise<IndexReport> {
+  async archiveProgress(corpusId: string): Promise<IngestProgress> {
+    return (
+      await request(`${documentsPath(corpusId)}/archive/progress`)
+    ).json();
+  },
+  async uploadArchive(
+    corpusId: string,
+    file: File,
+    onProgress?: (processed: number, total: number) => void,
+  ): Promise<IndexReport> {
+    let timer: number | undefined;
+    if (onProgress) {
+      const poll = async () => {
+        try {
+          const progress = await this.archiveProgress(corpusId);
+          onProgress(progress.processed, progress.total);
+        } catch {
+          // Индексация ещё не началась или запрос прогресса не успел.
+        }
+      };
+      timer = window.setInterval(() => void poll(), 400);
+    }
     const body = new FormData();
     body.append('file', file);
-    return (
-      await request(`${documentsPath(corpusId)}/archive`, {
-        method: 'POST',
-        body,
-      })
-    ).json();
+    try {
+      return (
+        await request(`${documentsPath(corpusId)}/archive`, {
+          method: 'POST',
+          body,
+        })
+      ).json();
+    } finally {
+      if (timer !== undefined) window.clearInterval(timer);
+    }
   },
   async remove(corpusId: string, id: string) {
     await request(documentPath(corpusId, id), { method: 'DELETE' });

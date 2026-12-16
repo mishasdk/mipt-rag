@@ -56,3 +56,22 @@ def get_indexer(manager: Manager):
 
 
 Indexer = Annotated[CorpusManager, Depends(get_indexer)]
+
+
+def get_fragment_search(request: Request):
+    indexes = {
+        "bm25": getattr(request.app.state, "bm25_index", None),
+        "rag": getattr(request.app.state, "rag_index", None),
+    }
+
+    def search(method: str, corpus_id: str, query: str, limit: int):
+        index = indexes[method]
+        if index is None:
+            label = "BM25" if method == "bm25" else "RAG"
+            raise HTTPException(503, f"Поиск фрагментов {label} не подключён")
+        return index.search(corpus_id, query, limit=limit)
+
+    return search
+
+
+FragmentSearch = Annotated[object, Depends(get_fragment_search)]

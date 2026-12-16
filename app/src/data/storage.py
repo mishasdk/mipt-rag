@@ -1,4 +1,4 @@
-"""Хранилище корпусов. Документы попадают в корпус только из zip-архива."""
+"""Хранилище корпусов: архив заменяет корпус, один файл добавляется или удаляется отдельно."""
 
 import json
 import re
@@ -6,6 +6,7 @@ import threading
 import zipfile
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
@@ -27,6 +28,18 @@ class CorpusBusyError(RuntimeError):
     """Пока корпус индексируется, второй прогон в него не записывает чанки."""
 
 
+class DocumentExistsError(ValueError):
+    """В корпусе уже есть документ с таким именем файла."""
+
+
+@dataclass(frozen=True)
+class IngestProgress:
+    """Сколько файлов архива уже обработано."""
+
+    processed: int
+    total: int
+
+
 class CorpusStore:
     """CorpusManager и CorpusIndexer поверх PostgreSQL."""
 
@@ -43,6 +56,7 @@ class CorpusStore:
         self._on_corpus_changed = on_corpus_changed
         self._guard = threading.Lock()
         self._busy: set[str] = set()
+        self._progress: dict[str, IngestProgress] = {}
 
     def create_corpus(self, name: str) -> Corpus:
         corpus = Corpus(str(uuid4()), name)
@@ -126,6 +140,68 @@ class CorpusStore:
             ).fetchall()
         return [_document(row) for row in rows]
 
+    def add_document(self, corpus_id: str, filename: str, content: bytes) -> Document:
+        """Добавляет один файл. Остальные документы корпуса не меняются."""
+        with self._exclusive(corpus_id):
+            if self.get_corpus(corpus_id) is None:
+                raise KeyError(corpus_id)
+            if self._filename_taken(corpus_id, filename):
+                raise DocumentExistsError(filename)
+            document = self._store_file(corpus_id, filename, content, {})
+            self._changed(corpus_id)
+            return document
+
+    def read_document(self, corpus_id: str, document_id: str) -> bytes:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT original
+                FROM documents
+                WHERE corpus_id = %s AND id = %s
+                """,
+                (corpus_id, document_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(document_id)
+        return bytes(row[0])
+
+    def replace_document(
+        self,
+        corpus_id: str,
+        document_id: str,
+        filename: str,
+        content: bytes,
+    ) -> Document:
+        """Сохраняет id документа и заменяет его байты и чанки."""
+        with self._exclusive(corpus_id):
+            current = self.get_document(corpus_id, document_id)
+            if current is None:
+                raise KeyError(document_id)
+            if filename != current.filename and self._filename_taken(corpus_id, filename):
+                raise DocumentExistsError(filename)
+            try:
+                rows = self._prepare_chunks(filename, content, {})
+                status, error = "indexed", None
+            except Exception as exc:
+                rows, status, error = (), "failed", _error_text(exc)
+            self._rewrite_document(
+                document_id, corpus_id, filename, content, status, error, rows
+            )
+            self._changed(corpus_id)
+            return Document(document_id, corpus_id, filename, status, error)
+
+    def delete_document(self, corpus_id: str, document_id: str) -> None:
+        """Удаляет один документ и его чанки. Остальные файлы остаются."""
+        with self._exclusive(corpus_id):
+            with self._pool.connection() as conn:
+                deleted = conn.execute(
+                    "DELETE FROM documents WHERE corpus_id = %s AND id = %s",
+                    (corpus_id, document_id),
+                )
+            if deleted.rowcount == 0:
+                raise KeyError(document_id)
+            self._changed(corpus_id)
+
     def ingest_archive(self, corpus_id: str, archive: Path) -> IndexReport:
         """Заменяет содержимое корпуса документами из архива.
 
@@ -137,19 +213,23 @@ class CorpusStore:
         with self._exclusive(corpus_id):
             started = perf_counter()
             source_name = Path(archive).name
-            reason = self._reject_archive(Path(archive))
-            if reason is not None:
-                report = IndexReport(0, (IndexFailure(source_name, reason),))
-                self._save_run(corpus_id, source_name, report, perf_counter() - started)
-                return report
+            try:
+                reason = self._reject_archive(Path(archive))
+                if reason is not None:
+                    report = IndexReport(0, (IndexFailure(source_name, reason),))
+                    self._save_run(corpus_id, source_name, report, perf_counter() - started)
+                    return report
 
-            titles, files = _read_archive(Path(archive))
-            self._clear_documents(corpus_id)
-            indexed, failures = self._index_files(corpus_id, titles, files)
-            report = IndexReport(indexed, tuple(failures))
-            self._save_run(corpus_id, source_name, report, perf_counter() - started)
-            self._changed(corpus_id)
-            return report
+                titles, files = _read_archive(Path(archive))
+                self._set_progress(corpus_id, 0, len(files))
+                self._clear_documents(corpus_id)
+                indexed, failures = self._index_files(corpus_id, titles, files)
+                report = IndexReport(indexed, tuple(failures))
+                self._save_run(corpus_id, source_name, report, perf_counter() - started)
+                self._changed(corpus_id)
+                return report
+            finally:
+                self._clear_progress(corpus_id)
 
     def _reject_archive(self, archive: Path) -> str | None:
         if not archive.is_file():
@@ -176,9 +256,83 @@ class CorpusStore:
                     return "Распакованный архив больше лимита"
         return None
 
+    def ingest_progress(self, corpus_id: str) -> IngestProgress | None:
+        """Текущий счётчик файлов. None, если архив сейчас не индексируется."""
+        with self._guard:
+            return self._progress.get(corpus_id)
+
+    def _set_progress(self, corpus_id: str, processed: int, total: int) -> None:
+        with self._guard:
+            self._progress[corpus_id] = IngestProgress(processed, total)
+
+    def _clear_progress(self, corpus_id: str) -> None:
+        with self._guard:
+            self._progress.pop(corpus_id, None)
+
     def _changed(self, corpus_id: str) -> None:
         if self._on_corpus_changed is not None:
             self._on_corpus_changed(corpus_id)
+
+    def _filename_taken(self, corpus_id: str, filename: str) -> bool:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM documents WHERE corpus_id = %s AND filename = %s",
+                (corpus_id, filename),
+            ).fetchone()
+        return row is not None
+
+    def _rewrite_document(
+        self,
+        document_id: str,
+        corpus_id: str,
+        filename: str,
+        content: bytes,
+        status: str,
+        error: str | None,
+        chunks: Sequence[tuple],
+    ) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "DELETE FROM chunks WHERE document_id = %s",
+                    (document_id,),
+                )
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET filename = %s,
+                        index_status = %s,
+                        index_error = %s,
+                        original = %s,
+                        updated_at = now()
+                    WHERE id = %s AND corpus_id = %s
+                    """,
+                    (filename, status, error, content, document_id, corpus_id),
+                )
+                if chunks:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO chunks (
+                                id, corpus_id, document_id, chunk_index,
+                                content, search_text, location, embedding
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            [
+                                (
+                                    chunk_id,
+                                    corpus_id,
+                                    document_id,
+                                    index,
+                                    text,
+                                    search_text,
+                                    location,
+                                    vector,
+                                )
+                                for chunk_id, index, text, search_text, location, vector in chunks
+                            ],
+                        )
 
     def _clear_documents(self, corpus_id: str) -> None:
         with self._pool.connection() as conn:
@@ -193,18 +347,22 @@ class CorpusStore:
         indexed = 0
         failures: list[IndexFailure] = []
         seen: set[str] = set()
-        for filename, content in files:
-            if filename in seen:
-                failures.append(IndexFailure(filename, "Дубль имени файла"))
-                continue
-            seen.add(filename)
-            document = self._store_file(corpus_id, filename, content, titles)
-            if document.index_status == "indexed":
-                indexed += 1
-            else:
-                failures.append(
-                    IndexFailure(filename, document.index_error or "ошибка индексации")
-                )
+        total = len(files)
+        for index, (filename, content) in enumerate(files, start=1):
+            try:
+                if filename in seen:
+                    failures.append(IndexFailure(filename, "Дубль имени файла"))
+                    continue
+                seen.add(filename)
+                document = self._store_file(corpus_id, filename, content, titles)
+                if document.index_status == "indexed":
+                    indexed += 1
+                else:
+                    failures.append(
+                        IndexFailure(filename, document.index_error or "ошибка индексации")
+                    )
+            finally:
+                self._set_progress(corpus_id, index, total)
         return indexed, failures
 
     def _store_file(

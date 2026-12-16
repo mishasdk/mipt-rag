@@ -12,6 +12,7 @@ import {
   type Corpus,
   type CorpusDocument,
   type IndexReport,
+  type IngestProgress,
 } from './api';
 import { useList } from './useList';
 
@@ -43,6 +44,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
   const [error, setError] = useState('');
   const [activity, setActivity] = useState('');
   const [report, setReport] = useState<IndexReport | null>(null);
+  const [progress, setProgress] = useState<IngestProgress | null>(null);
 
   async function change(action: () => Promise<unknown>, activity: string) {
     setError('');
@@ -75,9 +77,21 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
     const prompt = `Архив заменит документы корпуса «${corpus.name}». Продолжить?`;
     if (!window.confirm(prompt)) return;
     setReport(null);
+    setProgress({ processed: 0, total: 0 });
     void change(async () => {
-      setReport(await api.uploadArchive(corpus.id, file));
-    }, 'Индексируем архив…');
+      try {
+        setReport(
+          await api.uploadArchive(corpus.id, file, (processed, total) => {
+            setProgress((current) => {
+              if (total === 0 && current && current.total > 0) return current;
+              return { processed, total };
+            });
+          }),
+        );
+      } finally {
+        setProgress(null);
+      }
+    }, '');
   }
 
   function deleteFile(doc: CorpusDocument) {
@@ -116,6 +130,25 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
 
       {(activity || list.loading) && (
         <p role="status">{activity || 'Загружаем список…'}</p>
+      )}
+
+      {progress && (
+        <div className="archive-progress">
+          <p role="status">
+            {progress.total > 0
+              ? `Файлы архива: ${progress.processed} из ${progress.total}`
+              : 'Индексируем архив…'}
+          </p>
+          {progress.total > 0 ? (
+            <progress
+              aria-label="Прогресс загрузки архива"
+              max={progress.total}
+              value={progress.processed}
+            />
+          ) : (
+            <progress aria-label="Прогресс загрузки архива" />
+          )}
+        </div>
       )}
 
       {report && (

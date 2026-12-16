@@ -58,6 +58,10 @@ export async function createDemoApi() {
     res.json(items.map((item) => item.metadata));
   });
 
+  router.get(documentsPath + '/archive/progress', (req, res) => {
+    res.json({ processed: 0, total: 0 });
+  });
+
   router.post(documentsPath + '/archive', async (req, res) => {
     const request = new Request('http://localhost', {
       method: 'POST',

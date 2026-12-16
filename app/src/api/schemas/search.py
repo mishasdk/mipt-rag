@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...search import Citation
@@ -36,3 +38,31 @@ class SearchResponseOut(BaseModel):
     message: str
     refused: bool = Field(description="Агенту не хватило подтверждений для ответа")
     citations: list[Citation]
+
+
+class FragmentSearchBody(BaseModel):
+    corpus_id: NonEmptyText = Field(examples=["demo"])
+    query: NonEmptyText = Field(examples=["В какие дни выплачивается заработная плата?"])
+    method: Literal["bm25", "rag"] = Field(
+        description="bm25 — лексический индекс, rag — гибридный поиск фрагментов",
+        examples=["bm25"],
+    )
+    limit: int = Field(5, ge=1, le=50, description="Сколько фрагментов вернуть")
+
+
+class FragmentSourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    corpus_id: str
+    document_id: str
+    filename: str
+    locator: str
+
+
+class FragmentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    text: str
+    score: float | None = None
+    source: FragmentSourceOut

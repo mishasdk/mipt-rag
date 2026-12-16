@@ -10,6 +10,13 @@ class IndexFailureOut(BaseModel):
     reason: str
 
 
+class IngestProgressOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    processed: int = Field(description="Сколько файлов архива уже обработано")
+    total: int = Field(description="Сколько файлов в архиве нужно обработать")
+
+
 class IndexReportOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

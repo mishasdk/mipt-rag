@@ -239,6 +239,21 @@ a, .text-button { color: var(--accent-text); text-underline-offset: 3px; }
   font-size: 13px;
 }
 .notice button { background: transparent; border: 0; color: var(--accent-text); }
+.archive-progress { margin-top: 10px; }
+.archive-progress progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 6px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-sunken);
+  appearance: none;
+}
+.archive-progress progress::-webkit-progress-bar { background: var(--bg-sunken); }
+.archive-progress progress::-webkit-progress-value { background: var(--accent); }
+.archive-progress progress::-moz-progress-bar { background: var(--accent); }
 .archive-report { margin: 8px 0 0; color: var(--text-muted); font-size: 13px; }
 .archive-report p { margin: 0; }
 .archive-report ul { margin: 6px 0 0; padding-left: 18px; }

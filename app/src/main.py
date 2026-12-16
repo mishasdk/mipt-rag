@@ -3,7 +3,7 @@ from fastapi import FastAPI
 
 from .api import corpora, documents, health, search
 from .config import APP_HOST, APP_PORT
-from .data import CorpusManager
+from .data import CorpusManager, FragmentIndex
 from .rag import RagRetriever
 from .search import SearchAgent, build_search_components
 
@@ -13,12 +13,15 @@ def init_components(
     corpus_manager: CorpusManager | None,
     search_agent: SearchAgent | None,
     retriever: RagRetriever | None,
+    baseline: FragmentIndex | None,
 ) -> None:
     if search_agent is None and retriever is not None:
         search_agent = build_search_components(retriever).agent
 
     app.state.corpus_manager = corpus_manager
     app.state.search_agent = search_agent
+    app.state.rag_index = retriever if callable(getattr(retriever, "search", None)) else None
+    app.state.bm25_index = baseline
 
 
 def init_api(app: FastAPI) -> None:
@@ -31,9 +34,10 @@ def create_app(
     corpus_manager: CorpusManager | None = None,
     search_agent: SearchAgent | None = None,
     retriever: RagRetriever | None = None,
+    baseline: FragmentIndex | None = None,
 ) -> FastAPI:
     app = FastAPI(title="MIPT RAG API", version="1.0")
-    init_components(app, corpus_manager, search_agent, retriever)
+    init_components(app, corpus_manager, search_agent, retriever, baseline)
     init_api(app)
 
     return app
@@ -50,6 +54,7 @@ def serve() -> None:
     application = create_app(
         corpus_manager=components.corpora,
         retriever=components.fragments,
+        baseline=components.baseline,
     )
     uvicorn.run(application, host=APP_HOST, port=APP_PORT)
 

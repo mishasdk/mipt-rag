@@ -11,7 +11,7 @@ import pytest
 from src.data.config import IndexingSettings
 from src.data.db import create_pool, init_schema
 from src.data.parsers import parse_bytes
-from src.data.storage import CorpusBusyError, CorpusStore
+from src.data.storage import CorpusBusyError, CorpusStore, DocumentExistsError
 
 pytest.importorskip("pymupdf")
 
@@ -216,6 +216,67 @@ def test_second_archive_drops_missing_files_and_delete_corpus_drops_chunks(tmp_p
         ).fetchone()
     assert left is not None
     assert left[0] == 0
+
+
+def test_add_and_delete_one_document_keeps_the_neighbor(store):
+    corpus_store, _embedder = store
+    corpus = corpus_store.create_corpus("По одному")
+    pay = corpus_store.add_document(
+        corpus.id,
+        "pay.txt",
+        "Зарплата выплачивается дважды в месяц.".encode(),
+    )
+    trip = corpus_store.add_document(
+        corpus.id,
+        "trip.txt",
+        "Командировка оформляется приказом руководителя.".encode(),
+    )
+
+    assert pay.index_status == "indexed"
+    assert corpus_store.read_document(corpus.id, pay.id).startswith("Зарплата".encode())
+    with pytest.raises(DocumentExistsError):
+        corpus_store.add_document(corpus.id, "pay.txt", "Другая зарплата.".encode())
+
+    corpus_store.delete_document(corpus.id, pay.id)
+    names = [item.filename for item in corpus_store.list_documents(corpus.id)]
+    assert names == ["trip.txt"]
+    assert corpus_store.get_document(corpus.id, pay.id) is None
+    assert corpus_store.get_document(corpus.id, trip.id) is not None
+    with corpus_store._pool.connection() as conn:
+        left = conn.execute(
+            "SELECT count(*) FROM chunks WHERE document_id = %s",
+            (pay.id,),
+        ).fetchone()
+    assert left is not None
+    assert left[0] == 0
+    with pytest.raises(KeyError):
+        corpus_store.delete_document(corpus.id, pay.id)
+
+
+def test_ingest_progress_counts_files(tmp_path: Path, store):
+    corpus_store, _embedder = store
+    corpus = corpus_store.create_corpus("Прогресс")
+    archive = tmp_path / "two.zip"
+    _zip(archive, {"one.txt": "Первый файл.".encode(), "two.txt": "Второй файл.".encode()})
+    seen: list[tuple[int, int]] = []
+    original = corpus_store._index_files
+
+    def watch(corpus_id, titles, files):
+        current = corpus_store.ingest_progress(corpus_id)
+        assert current is not None
+        seen.append((current.processed, current.total))
+        result = original(corpus_id, titles, files)
+        done = corpus_store.ingest_progress(corpus_id)
+        assert done is not None
+        seen.append((done.processed, done.total))
+        return result
+
+    corpus_store._index_files = watch
+    report = corpus_store.ingest_archive(corpus.id, archive)
+
+    assert report.indexed_documents == 2
+    assert seen == [(0, 2), (2, 2)]
+    assert corpus_store.ingest_progress(corpus.id) is None
 
 
 def test_second_ingest_while_busy_is_rejected(tmp_path: Path, store):
