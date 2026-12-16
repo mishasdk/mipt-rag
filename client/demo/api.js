@@ -58,6 +58,33 @@ export async function createDemoApi() {
     res.json(items.map((item) => item.metadata));
   });
 
+  router.post(documentsPath + '/archive', async (req, res) => {
+    const request = new Request('http://localhost', {
+      method: 'POST',
+      headers: req.headers,
+      body: req,
+      duplex: 'half',
+    });
+    const file = (await request.formData()).get('file');
+    if (!(file instanceof File) || !file.name.toLowerCase().endsWith('.zip')) {
+      return res.status(415).json({ detail: 'Нужен zip-архив.' });
+    }
+
+    res.locals.files.clear();
+    const metadata = {
+      id: randomUUID(),
+      corpus_id: req.params.corpusId,
+      filename: file.name,
+      index_status: 'failed',
+      index_error: 'Деморежим не индексирует архив.',
+    };
+    res.locals.files.set(metadata.id, { metadata, file });
+    res.json({
+      indexed_documents: 0,
+      failures: [{ filename: file.name, reason: metadata.index_error }],
+    });
+  });
+
   router.post(documentsPath, async (req, res) => {
     const request = new Request('http://localhost', {
       method: 'POST',

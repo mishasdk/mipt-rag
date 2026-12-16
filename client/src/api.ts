@@ -11,6 +11,11 @@ export interface CorpusDocument {
   index_error: string | null;
 }
 
+export interface IndexReport {
+  indexed_documents: number;
+  failures: { filename: string; reason: string }[];
+}
+
 type Source =
   | {
       corpus_id: string;
@@ -81,6 +86,16 @@ export const api = {
     body.append('file', file);
     return (
       await request(documentsPath(corpusId), { method: 'POST', body })
+    ).json();
+  },
+  async uploadArchive(corpusId: string, file: File): Promise<IndexReport> {
+    const body = new FormData();
+    body.append('file', file);
+    return (
+      await request(`${documentsPath(corpusId)}/archive`, {
+        method: 'POST',
+        body,
+      })
     ).json();
   },
   async remove(corpusId: string, id: string) {
