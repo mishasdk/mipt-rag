@@ -206,7 +206,7 @@ export function CorpusManager({
       }}
     >
       <div className="section-head">
-        <h2 id="manager-title">Корпуса</h2>
+        <h2 id="manager-title">Корпусы</h2>
         <button
           className="btn-clear"
           disabled={busy}

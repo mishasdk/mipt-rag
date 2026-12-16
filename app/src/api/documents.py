@@ -1,12 +1,14 @@
-from pathlib import PurePosixPath
+import tempfile
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 
-from .dependencies import FileManager, Manager
+from ..data.storage import CorpusBusyError
+from .dependencies import FileManager, Indexer, Manager
 from .schemas.common import NOT_FOUND, UNAVAILABLE, ErrorResponse
-from .schemas.documents import DocumentOut
+from .schemas.documents import DocumentOut, IndexReportOut
 
 router = APIRouter(
     prefix="/corpora/{corpus_id}/documents",
@@ -23,6 +25,11 @@ UPLOAD_ERRORS = {
     415: {"model": ErrorResponse, "description": "Поддерживаются DOCX и TXT"},
 }
 Original = Annotated[UploadFile, File(description="Один документ DOCX или TXT в UTF-8")]
+Archive = Annotated[UploadFile, File(description="Zip-архив документов корпуса")]
+ARCHIVE_ERRORS = {
+    409: {"model": ErrorResponse, "description": "Корпус уже индексируется"},
+    415: {"model": ErrorResponse, "description": "Нужен zip-архив"},
+}
 
 
 def read_upload(file: UploadFile) -> tuple[str, bytes]:
@@ -45,6 +52,30 @@ def add_document(corpus_id: str, file: Original, manager: FileManager):
         return manager.add_document(corpus_id, filename, content)
     except KeyError as error:
         raise HTTPException(404, "Корпус не найден") from error
+
+
+@router.post(
+    "/archive",
+    response_model=IndexReportOut,
+    summary="Загрузить архив документов",
+    responses=ARCHIVE_ERRORS,
+)
+def ingest_archive(corpus_id: str, file: Archive, indexer: Indexer):
+    """Заменяет документы выбранного корпуса содержимым zip-архива и индексирует их."""
+    filename = PurePosixPath((file.filename or "").replace("\\", "/")).name
+    if PurePosixPath(filename).suffix.lower() != ".zip":
+        raise HTTPException(415, "Нужен zip-архив")
+
+    content = file.file.read()
+    with tempfile.TemporaryDirectory() as directory:
+        archive = Path(directory) / filename
+        archive.write_bytes(content)
+        try:
+            return indexer.ingest_archive(corpus_id, archive)
+        except KeyError as error:
+            raise HTTPException(404, "Корпус не найден") from error
+        except CorpusBusyError as error:
+            raise HTTPException(409, "Корпус уже индексируется") from error
 
 
 @router.get("", response_model=list[DocumentOut], summary="Получить список документов")

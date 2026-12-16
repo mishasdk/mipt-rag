@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.data import Corpus, CorpusManager, Document, DocumentLocation
+from src.data import Corpus, CorpusManager, Document, DocumentLocation, IndexFailure, IndexReport
 from src.main import create_app
 from src.search import Citation, SearchRequest, SearchResponse, WebSource
 
@@ -204,6 +204,37 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 503)
             self.assertEqual(response.json()["detail"], "Модуль поиска не подключён")
 
+    def test_ingest_archive(self):
+        corpus_id = self.create_corpus()
+        url = f"{self.base}/{corpus_id}/documents/archive"
+        seen = {}
+
+        def ingest_archive(target_id, archive):
+            seen["corpus_id"] = target_id
+            seen["name"] = Path(archive).name
+            seen["size"] = Path(archive).stat().st_size
+            return IndexReport(1, (IndexFailure("bad.txt", "пусто"),))
+
+        self.manager.ingest_archive = ingest_archive
+        response = self.client.post(url, files={"file": ("корпус.zip", b"zip-bytes")})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"indexed_documents": 1, "failures": [{"filename": "bad.txt", "reason": "пусто"}]},
+        )
+        self.assertEqual(seen, {"corpus_id": corpus_id, "name": "корпус.zip", "size": 9})
+        self.assertEqual(self.client.post(url, files={"file": ("note.txt", b"text")}).status_code, 415)
+
+        plain = MemoryCorpora()
+        with TestClient(create_app(corpus_manager=plain)) as client:
+            created = client.post(self.base, json={"name": "Пустой"}).json()["id"]
+            rejected = client.post(
+                f"{self.base}/{created}/documents/archive",
+                files={"file": ("corpus.zip", b"zip-bytes")},
+            )
+            self.assertEqual(rejected.status_code, 503)
+            self.assertEqual(rejected.json()["detail"], "Загрузка архива не подключена")
+
     def test_archive_only_manager(self):
         manager = Mock(spec=CorpusManager)
         manager.list_documents.return_value = []
@@ -239,7 +270,10 @@ class ApiTests(unittest.TestCase):
         schema = self.client.get("/openapi.json").json()["paths"]
         self.assertTrue(all(path.startswith("/api/v1/") for path in schema))
         operations = [operation for path in schema.values() for operation in path.values()]
-        self.assertEqual(len(operations), 13)
+        self.assertEqual(len(operations), 14)
+        archive = schema[self.base + "/{corpus_id}/documents/archive"]["post"]
+        self.assertEqual(archive["summary"], "Загрузить архив документов")
+        self.assertIn("multipart/form-data", archive["requestBody"]["content"])
         for operation in operations:
             self.assertTrue(operation["tags"] and operation["summary"] and operation["description"])
 

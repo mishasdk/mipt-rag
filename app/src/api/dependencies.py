@@ -46,3 +46,13 @@ def get_file_manager(manager: Manager) -> DocumentFileManager:
 
 
 FileManager = Annotated[DocumentFileManager, Depends(get_file_manager)]
+
+
+def get_indexer(manager: Manager):
+    if not callable(getattr(manager, "ingest_archive", None)):
+        raise HTTPException(503, "Загрузка архива не подключена")
+
+    return manager
+
+
+Indexer = Annotated[CorpusManager, Depends(get_indexer)]

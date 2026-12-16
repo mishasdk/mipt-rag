@@ -3,6 +3,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from ...data import IndexStatus
 
 
+class IndexFailureOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    filename: str
+    reason: str
+
+
+class IndexReportOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    indexed_documents: int = Field(description="Сколько файлов проиндексировано")
+    failures: list[IndexFailureOut] = Field(description="Файлы, которые не попали в индекс")
+
+
 class DocumentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

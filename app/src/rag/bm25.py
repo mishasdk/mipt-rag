@@ -52,7 +52,7 @@ def build_bm25_rag_components(
 ) -> RagComponents:
     """Собирает `RagComponents` поверх лексического индекса BM25.
 
-    Если задано `dataset_name`, индекс строится сразу; иначе корпуса
+    Если задано `dataset_name`, индекс строится сразу; иначе корпусы
     подгружаются лениво по `corpus_id`.
     """
     index = Bm25Index(dataset_name, data_dir=data_dir) if dataset_name is not None else None

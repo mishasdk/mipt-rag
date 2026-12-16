@@ -14,13 +14,13 @@ from src.data.db import create_pool, init_schema  # noqa: E402
 
 def test_database_url_expands_placeholders(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FASTAPI_ENV", "development")
-    monkeypatch.setenv("POSTGRES_PORT", "15432")
+    monkeypatch.setenv("POSTGRES_PORT", "6432")
     monkeypatch.setenv(
         "DATABASE_URL",
         "postgresql://postgres:secret@localhost:${POSTGRES_PORT:-5432}/rag_${FASTAPI_ENV}",
     )
     settings = IndexingSettings.from_env()
-    assert settings.database_url == "postgresql://postgres:secret@localhost:15432/rag_development"
+    assert settings.database_url == "postgresql://postgres:secret@localhost:6432/rag_development"
 
 
 def test_settings_follow_env_and_keep_chunk_defaults(monkeypatch: pytest.MonkeyPatch):

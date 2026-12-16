@@ -1,15 +1,15 @@
 # Что осталось: корпус и индексация
 
-Лексический бейзлайн — **BM25**, не TF-IDF. Парсер, очистка, чанкер, схема PostgreSQL, эмбеддинги и загрузка корпуса из zip уже есть. Ниже только то, чего в коде ещё нет: `searcher.py` и проверка в `app/tests/test_indexing.py`.
+Лексический бейзлайн — **BM25**, не TF-IDF. Парсер, очистка, чанкер, схема PostgreSQL, эмбеддинги, загрузка корпуса из zip, гибридный поиск и BM25 по чанкам базы уже есть. Ниже только то, чего в коде ещё нет: сборка модуля в `create_app`.
 
 Docker Compose, React-клиент и HTTP API уже собраны. Хранилище нужно вписать в них, а не проектировать второй сервис и второй набор ручек.
 
 ## Как устроен продукт сейчас
 
 - База уже есть: сервис `db` в `docker-compose.yaml`, образ `pgvector/pgvector:pg18`. Строка подключения — `DATABASE_URL` из `.env`.
-- Клиент загружает **один файл** в корпус (`POST /api/v1/corpora/{corpus_id}/documents`), умеет удалять его и смотрит `index_status` / `index_error`. Zip через интерфейс не принимается.
+- Клиент по-прежнему загружает **один файл** (`POST /api/v1/corpora/{corpus_id}/documents`). Архив принимается отдельным методом `POST .../documents/archive`.
 - API документов принимает только `.docx` и `.txt`. Замена файла — `PUT`, скачивание оригинала — `GET .../content`, удаление — `DELETE`. Контракт этих операций — `DocumentFileManager` в `app/src/api/dependencies.py`.
-- Список, создание, переименование и удаление корпуса уже висят на `CorpusManager`. Пока `create_app()` вызывается без менеджера, ручки отвечают 503.
+- Список, создание, переименование и удаление корпуса висят на `CorpusManager`. Процесс API поднимает его из PostgreSQL. Тесты по-прежнему вызывают `create_app()` без менеджера и получают 503.
 - Вопрос из чата идёт в `POST /api/v1/search`. Агент берёт фрагменты у `RagRetriever.retrieve(corpus_id, query, limit=...)`. Отдельной ручки гибридного поиска нет: гибрид подставляется тем же контрактом, что сейчас занимает BM25.
 - Пакетная загрузка Dataset A / Dataset B остаётся в `CorpusIndexer.ingest_archive` и в `.env` (`DATASET_ARCHIVE`, `CORPUS_NAME`). После freeze меняются только путь к архиву и имя корпуса.
 - `manifest.jsonl` по-прежнему необязателен.
@@ -59,35 +59,24 @@ Docker Compose, React-клиент и HTTP API уже собраны. Храни
 
 ## 4. Гибридный поиск
 
-Заполнить `app/src/data/searcher.py`. Класс реализует `FragmentIndex.search(corpus_id, query, *, limit)` и тот же вызов, что ждёт агент: `retrieve(corpus_id, query, limit=...)`.
+`HybridSearcher` в `app/src/data/searcher.py` ищет только по чанкам выбранного `corpus_id`. `search(corpus_id, query, limit=...)` и `retrieve` отдают до `limit` фрагментов. Если лимит не передан, берётся `SEARCH_TOP_K`.
 
-- Кандидаты только из `chunks` этого `corpus_id`.
-- Плотная часть: косинус по `embedding` (`<=>`), не больше `SEARCH_CANDIDATES_K`.
-- Полнотекстовая часть: `websearch_to_tsquery('russian', ...)` или заранее очищенный запрос, чтобы кавычки и скобки не роняли SQL. Ранг — `ts_rank_cd`.
-- Слияние — RRF с `HYBRID_RRF_K`, `HYBRID_DENSE_WEIGHT`, `HYBRID_FTS_WEIGHT`.
-- Наружу — до `limit` объектов `Fragment` в формате из начала документа. Пустой запрос и пустой корпус дают `[]`.
+Плотная часть — косинус по `embedding`, не больше `SEARCH_CANDIDATES_K`. Полнотекстовая — `websearch_to_tsquery('russian', ...)` и `ts_rank_cd`; кавычки и скобки из запроса убираются заранее. Списки сливаются через RRF с `HYBRID_RRF_K`, `HYBRID_DENSE_WEIGHT` и `HYBRID_FTS_WEIGHT`.
 
-`ts_rank_cd` не заменяет бейзлайн: у него нет IDF по корпусу. Бейзлайн остаётся существующий BM25.
+`Fragment.text` — текст чанка без названия документа. `locator` такой же, как у BM25: `{раздел}, абз. {start}–{end}` и при наличии страницы `, стр. {N}`. Пустой запрос и пустой корпус дают `[]`. Полнотекстовый ранг не заменяет BM25: у него нет IDF по корпусу.
 
-## 5. BM25 как `DataComponents.baseline`
+## 5. BM25 по чанкам базы
 
-Алгоритм не переписывать: `BM25Okapi`, `k1=1.5`, `b=0.75`, леммы `pymorphy3`, токены от 3 символов.
+`DbBm25Index` в `app/src/data/bm25_db.py` реализует `FragmentIndex.search(corpus_id, query, *, limit)`. Ранжирование то же, что у файлового индекса: `BM25Okapi`, `k1=1.5`, `b=0.75`, леммы `pymorphy3`, токены от 3 символов. Текст для сравнения — `search_text` уже записанных чанков, без второго чанкера.
 
-Сейчас `Bm25Index` строится по каталогу `.docx` и не читает таблицу `chunks`, а `search` не принимает `corpus_id`. Для оценки это должно быть то же ранжирование на **тех же чанках**, что у гибрида:
+`Fragment.text` — `content` чанка. `locator` такой же, как у гибрида. Пустой запрос, запрос без известных слов и чужой `corpus_id` дают `[]`.
 
-- источник — `content` / `search_text` / `location` чанков корпуса в БД, без второго чанкера;
-- сигнатура `FragmentIndex.search(corpus_id, query, *, limit)`;
-- после `replace_document`, удаления файла и `ingest_archive` индекс этого корпуса строится заново;
-- другой `corpus_id` не видит чужие чанки;
-- пустой запрос и запрос без известных слов — `[]`.
-
-Файловый `Bm25Index` и `app/src/rag/bm25.py` не ломать: ноутбуки и текущие тесты ходят в них напрямую. В `DataComponents` поле `baseline` — BM25 по чанкам БД, поле `fragments` — гибрид.
+После успешного `ingest_archive` и после `delete_corpus` хранилище вызывает `rebuild` этого корпуса. Отклонённый архив индекс не сбрасывает. Файловый `Bm25Index` и `app/src/rag/bm25.py` остаются для ноутбуков. В `DataComponents` поле `baseline` — этот индекс, поле `fragments` — гибрид.
 
 ## 6. Сборка и проверка
 
-- Фабрика модуля данных поднимает пул, схему, эмбеддер, хранилище, гибрид и BM25 и отдаёт `DataComponents`.
-- В `create_app` передать этот `CorpusManager` и гибрид как `RagRetriever`, чтобы `build_search_components` отвечал уже не лексическим индексом.
-- Для локальных эмбеддингов повесить на сервис `api` том кэша HuggingFace, чтобы модель не скачивалась при каждом старте.
+- `build_data_components` поднимает пул, схему, эмбеддер, хранилище, гибрид и BM25 и отдаёт `DataComponents`. `serve()` передаёт хранилище и гибрид в `create_app`.
+- На сервис `api` повешен том `hf-cache` (`HF_HOME=/cache/huggingface`), чтобы модель не скачивалась при каждом старте.
 - CLI поверх `ingest_archive`: архив и имя корпуса из `.env`, флаги пути и файла отчёта их перекрывают. Это путь автопроверки Dataset B.
 
 Прогон `app/tests/test_indexing.py`:

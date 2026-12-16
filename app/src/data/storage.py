@@ -4,7 +4,7 @@ import json
 import re
 import threading
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
@@ -35,10 +35,12 @@ class CorpusStore:
         pool: ConnectionPool,
         embedder: EmbeddingClient,
         settings: IndexingSettings,
+        on_corpus_changed: Callable[[str], None] | None = None,
     ) -> None:
         self._pool = pool
         self._embedder = embedder
         self._settings = settings
+        self._on_corpus_changed = on_corpus_changed
         self._guard = threading.Lock()
         self._busy: set[str] = set()
 
@@ -93,6 +95,7 @@ class CorpusStore:
                 )
             if deleted.rowcount == 0:
                 raise KeyError(corpus_id)
+            self._changed(corpus_id)
 
     def get_document(self, corpus_id: str, document_id: str) -> Document | None:
         with self._pool.connection() as conn:
@@ -145,6 +148,7 @@ class CorpusStore:
             indexed, failures = self._index_files(corpus_id, titles, files)
             report = IndexReport(indexed, tuple(failures))
             self._save_run(corpus_id, source_name, report, perf_counter() - started)
+            self._changed(corpus_id)
             return report
 
     def _reject_archive(self, archive: Path) -> str | None:
@@ -171,6 +175,10 @@ class CorpusStore:
                 if unpacked > self._settings.max_unpacked_bytes:
                     return "Распакованный архив больше лимита"
         return None
+
+    def _changed(self, corpus_id: str) -> None:
+        if self._on_corpus_changed is not None:
+            self._on_corpus_changed(corpus_id)
 
     def _clear_documents(self, corpus_id: str) -> None:
         with self._pool.connection() as conn:

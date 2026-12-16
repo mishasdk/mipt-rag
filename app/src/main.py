@@ -41,5 +41,18 @@ def create_app(
 
 app = create_app()
 
+
+def serve() -> None:
+    """Процесс API: корпус из PostgreSQL и гибридный поиск."""
+    from .data.factory import build_data_components
+
+    components = build_data_components()
+    application = create_app(
+        corpus_manager=components.corpora,
+        retriever=components.fragments,
+    )
+    uvicorn.run(application, host=APP_HOST, port=APP_PORT)
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host=APP_HOST, port=APP_PORT)
+    serve()
