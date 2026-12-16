@@ -11,6 +11,8 @@ import {
   originalUrl,
   type Corpus,
   type CorpusDocument,
+  type IndexReport,
+  type IngestProgress,
 } from './api';
 import { useList } from './useList';
 
@@ -41,6 +43,8 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
   const list = useList(load, stillIndexing);
   const [error, setError] = useState('');
   const [activity, setActivity] = useState('');
+  const [report, setReport] = useState<IndexReport | null>(null);
+  const [progress, setProgress] = useState<IngestProgress | null>(null);
 
   async function change(action: () => Promise<unknown>, activity: string) {
     setError('');
@@ -61,8 +65,33 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (file) {
+      setReport(null);
       void change(() => api.upload(corpus.id, file), 'Загружаем файл…');
     }
+  }
+
+  function uploadArchive(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const prompt = `Архив заменит документы корпуса «${corpus.name}». Продолжить?`;
+    if (!window.confirm(prompt)) return;
+    setReport(null);
+    setProgress({ processed: 0, total: 0 });
+    void change(async () => {
+      try {
+        setReport(
+          await api.uploadArchive(corpus.id, file, (processed, total) => {
+            setProgress((current) => {
+              if (total === 0 && current && current.total > 0) return current;
+              return { processed, total };
+            });
+          }),
+        );
+      } finally {
+        setProgress(null);
+      }
+    }, '');
   }
 
   function deleteFile(doc: CorpusDocument) {
@@ -76,19 +105,68 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
     <section aria-label="Состав корпуса">
       <div className="section-head">
         <h3>Файлы корпуса</h3>
-        <label className="file-picker btn-secondary">
-          Добавить файл
-          <input
-            type="file"
-            aria-label="Добавить файл"
-            disabled={busy}
-            onChange={uploadFile}
-          />
-        </label>
+        <div className="section-actions">
+          <label className="file-picker btn-secondary">
+            Загрузить архив
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              aria-label="Загрузить архив"
+              disabled={busy}
+              onChange={uploadArchive}
+            />
+          </label>
+          <label className="file-picker btn-secondary">
+            Добавить файл
+            <input
+              type="file"
+              aria-label="Добавить файл"
+              disabled={busy}
+              onChange={uploadFile}
+            />
+          </label>
+        </div>
       </div>
 
       {(activity || list.loading) && (
         <p role="status">{activity || 'Загружаем список…'}</p>
+      )}
+
+      {progress && (
+        <div className="archive-progress">
+          <p role="status">
+            {progress.total > 0
+              ? `Файлы архива: ${progress.processed} из ${progress.total}`
+              : 'Индексируем архив…'}
+          </p>
+          {progress.total > 0 ? (
+            <progress
+              aria-label="Прогресс загрузки архива"
+              max={progress.total}
+              value={progress.processed}
+            />
+          ) : (
+            <progress aria-label="Прогресс загрузки архива" />
+          )}
+        </div>
+      )}
+
+      {report && (
+        <div
+          className="archive-report"
+          role="status"
+        >
+          <p>Проиндексировано файлов: {report.indexed_documents}.</p>
+          {report.failures.length > 0 && (
+            <ul>
+              {report.failures.map((item) => (
+                <li key={item.filename}>
+                  {item.filename}: {item.reason}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {error && (
@@ -206,7 +284,7 @@ export function CorpusManager({
       }}
     >
       <div className="section-head">
-        <h2 id="manager-title">Корпуса</h2>
+        <h2 id="manager-title">Корпусы</h2>
         <button
           className="btn-clear"
           disabled={busy}

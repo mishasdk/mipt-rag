@@ -239,6 +239,24 @@ a, .text-button { color: var(--accent-text); text-underline-offset: 3px; }
   font-size: 13px;
 }
 .notice button { background: transparent; border: 0; color: var(--accent-text); }
+.archive-progress { margin-top: 10px; }
+.archive-progress progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 6px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-sunken);
+  appearance: none;
+}
+.archive-progress progress::-webkit-progress-bar { background: var(--bg-sunken); }
+.archive-progress progress::-webkit-progress-value { background: var(--accent); }
+.archive-progress progress::-moz-progress-bar { background: var(--accent); }
+.archive-report { margin: 8px 0 0; color: var(--text-muted); font-size: 13px; }
+.archive-report p { margin: 0; }
+.archive-report ul { margin: 6px 0 0; padding-left: 18px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 dialog {
   width: min(540px, 94vw);
@@ -252,8 +270,10 @@ dialog {
   box-shadow: 0 20px 60px oklch(0.05 0.005 260 / 0.6);
 }
 dialog::backdrop { background: oklch(0.08 0.005 260 / 0.65); backdrop-filter: blur(4px); }
-.section-head, .input-row, .file-list li { display: flex; align-items: center; gap: 10px; }
+.section-head, .input-row, .file-list li, .section-actions { display: flex; align-items: center; gap: 10px; }
 .section-head, .file-list li { justify-content: space-between; }
+.section-head { flex-wrap: wrap; }
+.section-actions { flex-wrap: wrap; justify-content: flex-end; }
 dialog h2, dialog h3 { margin: 0; font-size: 16px; }
 dialog h3 { font-size: 14px; }
 dialog label, dialog p { color: var(--text-muted); font-size: 13px; }
