@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { api, type Corpus } from './api';
 import { Chat } from './Chat';
 import { CorpusManager } from './CorpusManager';
+import { useIndexing } from './useIndexing';
 import { useList } from './useList';
 import './styles.css';
 
@@ -15,6 +16,7 @@ function App() {
   const active =
     corpora.items.find((corpus) => corpus.id === selectedId) ??
     corpora.items[0];
+  const indexing = useIndexing(active?.id);
 
   function openManager() {
     corpora.refresh();
@@ -47,6 +49,7 @@ function App() {
       <Chat
         corpora={corpora.items}
         active={active}
+        indexing={indexing}
         onSelect={select}
         onManage={openManager}
         loading={corpora.loading}
@@ -58,6 +61,7 @@ function App() {
         <CorpusManager
           corpora={corpora.items}
           active={active}
+          indexing={indexing}
           onSelect={select}
           onCreated={selectCreated}
           loading={corpora.loading}

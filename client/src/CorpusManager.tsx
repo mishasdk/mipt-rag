@@ -11,9 +11,8 @@ import {
   originalUrl,
   type Corpus,
   type CorpusDocument,
-  type IndexReport,
-  type IngestProgress,
 } from './api';
+import type { Indexing } from './useIndexing';
 import { useList } from './useList';
 
 const statusLabels = {
@@ -31,42 +30,29 @@ function stillIndexing(documents: CorpusDocument[]) {
 
 interface FilesProps {
   corpus: Corpus;
+  indexing: Indexing;
   busy: boolean;
   setBusy: (busy: boolean) => void;
 }
 
-function Documents({ corpus, busy, setBusy }: FilesProps) {
+function Documents({ corpus, indexing, busy, setBusy }: FilesProps) {
+  const { label, report, upload } = indexing;
+  const inProgress = Boolean(label);
+  const locked = busy || inProgress;
   const load = useCallback(
     (signal: AbortSignal) => api.documents(corpus.id, signal),
-    [corpus],
+    [corpus, inProgress, indexing.processed],
   );
   const list = useList(load, stillIndexing);
   const [error, setError] = useState('');
-  const [activity, setActivity] = useState('');
-  const [report, setReport] = useState<IndexReport | null>(null);
-  const [progress, setProgress] = useState<IngestProgress | null>(null);
-
-  async function change(action: () => Promise<unknown>, activity: string) {
-    setError('');
-    setActivity(activity);
-    setBusy(true);
-    try {
-      await action();
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      list.refresh();
-      setActivity('');
-      setBusy(false);
-    }
-  }
+  const [deleting, setDeleting] = useState(false);
 
   function uploadFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (file) {
-      setReport(null);
-      void change(() => api.upload(corpus.id, file), 'Загружаем файл…');
+      setError('');
+      void upload(file, 'file');
     }
   }
 
@@ -76,33 +62,40 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
     if (!file) return;
     const prompt = `Архив заменит документы корпуса «${corpus.name}». Продолжить?`;
     if (!window.confirm(prompt)) return;
-    setReport(null);
-    setProgress({ processed: 0, total: 0 });
-    void change(async () => {
-      try {
-        setReport(
-          await api.uploadArchive(corpus.id, file, (processed, total) => {
-            setProgress((current) => {
-              if (total === 0 && current && current.total > 0) return current;
-              return { processed, total };
-            });
-          }),
-        );
-      } finally {
-        setProgress(null);
-      }
-    }, '');
+    setError('');
+    void upload(file, 'archive');
   }
 
-  function deleteFile(doc: CorpusDocument) {
-    const prompt = `Удалить файл «${doc.filename}» из корпуса «${corpus.name}»?`;
-    if (window.confirm(prompt)) {
-      void change(() => api.remove(corpus.id, doc.id), 'Удаляем файл…');
+  async function deleteFile(doc: CorpusDocument) {
+    if (!window.confirm(`Удалить файл «${doc.filename}» из корпуса «${corpus.name}»?`)) return;
+    setError('');
+    setDeleting(true);
+    setBusy(true);
+    try {
+      await api.remove(corpus.id, doc.id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      list.refresh();
+      setDeleting(false);
+      setBusy(false);
     }
   }
 
+  const indexed = list.items.filter((doc) => doc.index_status === 'indexed').length;
+  const total = list.items.length;
+  const finished = !list.loading && !list.error && total > 0 && !stillIndexing(list.items);
+  const summary = indexed === total
+    ? `Индексация 100% · в индексе ${indexed} из ${total}`
+    : `Индексация завершена · в индексе ${indexed} из ${total} · ошибок ${total - indexed}`;
+
   return (
     <section aria-label="Состав корпуса">
+      {(label || finished) && (
+        <p className="indexing-status" role="status">
+          {label || summary}
+        </p>
+      )}
       <div className="section-head">
         <h3>Файлы корпуса</h3>
         <div className="section-actions">
@@ -112,7 +105,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
               type="file"
               accept=".zip,application/zip"
               aria-label="Загрузить архив"
-              disabled={busy}
+              disabled={locked}
               onChange={uploadArchive}
             />
           </label>
@@ -121,60 +114,33 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
             <input
               type="file"
               aria-label="Добавить файл"
-              disabled={busy}
+              disabled={locked}
               onChange={uploadFile}
             />
           </label>
         </div>
       </div>
 
-      {(activity || list.loading) && (
-        <p role="status">{activity || 'Загружаем список…'}</p>
+      {(deleting || (list.loading && !inProgress)) && (
+        <p role="status">{deleting ? 'Удаляем файл…' : 'Загружаем список…'}</p>
       )}
 
-      {progress && (
-        <div className="archive-progress">
-          <p role="status">
-            {progress.total > 0
-              ? `Файлы архива: ${progress.processed} из ${progress.total}`
-              : 'Индексируем архив…'}
-          </p>
-          {progress.total > 0 ? (
-            <progress
-              aria-label="Прогресс загрузки архива"
-              max={progress.total}
-              value={progress.processed}
-            />
-          ) : (
-            <progress aria-label="Прогресс загрузки архива" />
-          )}
-        </div>
+      {report && report.failures.length > 0 && (
+        <ul className="archive-report" role="alert">
+          {report.failures.map((item, index) => (
+            <li key={index}>
+              {item.filename}: {item.reason}
+            </li>
+          ))}
+        </ul>
       )}
 
-      {report && (
-        <div
-          className="archive-report"
-          role="status"
-        >
-          <p>Проиндексировано файлов: {report.indexed_documents}.</p>
-          {report.failures.length > 0 && (
-            <ul>
-              {report.failures.map((item) => (
-                <li key={item.filename}>
-                  {item.filename}: {item.reason}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-
-      {error && (
+      {(error || indexing.error) && (
         <p
           className="error"
           role="alert"
         >
-          {error}
+          {error || indexing.error}
         </p>
       )}
       {list.error && (
@@ -185,13 +151,13 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
           {list.error}
           <button
             onClick={list.refresh}
-            disabled={busy}
+            disabled={locked}
           >
             Повторить
           </button>
         </div>
       )}
-      {!list.loading && !list.error && !list.items.length && (
+      {!list.loading && !list.error && !list.items.length && !inProgress && (
         <p>В этом корпусе пока нет файлов.</p>
       )}
 
@@ -213,7 +179,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
             </div>
             <button
               className="btn-clear"
-              disabled={busy}
+              disabled={locked}
               aria-label={`Удалить ${doc.filename}`}
               onClick={() => deleteFile(doc)}
             >
@@ -229,6 +195,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
 interface Props {
   corpora: Corpus[];
   active?: Corpus;
+  indexing: Indexing;
   loading: boolean;
   error: string;
   refresh: () => void;
@@ -240,6 +207,7 @@ interface Props {
 export function CorpusManager({
   corpora,
   active,
+  indexing,
   loading,
   error,
   refresh,
@@ -369,6 +337,7 @@ export function CorpusManager({
         <Documents
           key={active.id}
           corpus={active}
+          indexing={indexing}
           busy={busy || loading}
           setBusy={setBusy}
         />
