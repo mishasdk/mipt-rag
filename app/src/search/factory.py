@@ -2,6 +2,7 @@
 
 import os
 
+from ..data import FragmentIndex
 from ..rag import RagRetriever
 from .agent import RagSearchAgent
 from .config import AgentSettings, LLMSettings, WikipediaSettings
@@ -21,13 +22,15 @@ def build_external_search() -> ExternalSearch | None:
 
 
 def build_search_components(
-    retriever: RagRetriever,
+    retriever: RagRetriever | FragmentIndex | None = None,
     *,
+    bm25_retriever: RagRetriever | FragmentIndex | None = None,
     llm: LLMClient | None = None,
     external: ExternalSearch | None = None,
 ) -> SearchComponents:
     agent = RagSearchAgent(
         retriever=retriever,
+        bm25_retriever=bm25_retriever,
         llm=llm or OpenAICompatibleLLM(LLMSettings.from_env()),
         external=external if external is not None else build_external_search(),
         settings=AgentSettings.from_env(),

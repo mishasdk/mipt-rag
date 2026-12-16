@@ -3,9 +3,24 @@
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..data import Fragment
+from ..data import Fragment, FragmentIndex
 from ..data.baseline import Bm25Index
 from .contracts import RagComponents, RagRetriever
+
+
+class FragmentIndexRetriever:
+    """Адаптер любого `FragmentIndex` (например `DbBm25Index`) под контракт `RagRetriever`."""
+
+    def __init__(self, index: FragmentIndex, *, default_limit: int = 5) -> None:
+        self._index = index
+        self._default_limit = default_limit
+
+    def retrieve(
+        self, corpus_id: str, query: str, *, limit: int | None = None
+    ) -> Sequence[Fragment]:
+        return self._index.search(
+            corpus_id, query, limit=self._default_limit if limit is None else limit
+        )
 
 
 class Bm25Retriever:

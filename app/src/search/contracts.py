@@ -1,8 +1,10 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from ..data import DocumentLocation
+
+SearchMethod = Literal["rag", "bm25"]
 
 
 @dataclass(frozen=True)
@@ -10,6 +12,8 @@ class SearchRequest:
     message: str
     corpus_id: str
     allow_external: bool = False
+    method: SearchMethod = "rag"
+    model: str | None = None
 
 
 @dataclass(frozen=True)

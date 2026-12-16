@@ -10,9 +10,9 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.data import Corpus, CorpusManager, Document, DocumentLocation, Fragment, IndexFailure, IndexReport
+from src.data import Corpus, CorpusManager, Document, DocumentLocation, Fragment, FragmentIndex, IndexFailure, IndexReport
 from src.main import create_app
-from src.search import Citation, SearchRequest, SearchResponse, WebSource
+from src.search import Citation, InvalidModelError, LLMError, SearchRequest, SearchResponse, WebSource
 
 
 class MemoryCorpora:
@@ -175,14 +175,36 @@ class ApiTests(unittest.TestCase):
             Citation("Пять дней.", WebSource("https://example.org/rules", "Правила")),
         ))
 
-        answer = self.client.post(url, json=dict(body, allow_external=True)).json()
-        self.assertEqual(self.agent.requests[-1], SearchRequest("Какой срок?", corpus_id, True))
+        answer = self.client.post(
+            url,
+            json=dict(body, allow_external=True, method="bm25", model="  google/gemini-2.5-flash  "),
+        ).json()
+        self.assertEqual(
+            self.agent.requests[-1],
+            SearchRequest("Какой срок?", corpus_id, True, "bm25", "google/gemini-2.5-flash"),
+        )
         self.assertFalse(answer["refused"])
         self.assertEqual(answer["citations"][0]["source"]["locator"], "п. 2")
         self.assertEqual(answer["citations"][1]["source"]["url"], "https://example.org/rules")
 
         self.assertEqual(self.client.post(url, json=dict(body, corpus_id="missing")).status_code, 404)
         self.assertEqual(len(self.agent.requests), 2)
+
+        def reject_model(request):
+            raise InvalidModelError(request.model or "", ("openai/gpt-4o-mini",))
+
+        self.agent.query = reject_model
+        bad_model = self.client.post(url, json=dict(body, model="bad/model"))
+        self.assertEqual(bad_model.status_code, 400)
+        self.assertIn("bad/model", bad_model.json()["detail"])
+
+        def fail_llm(request):
+            raise LLMError("upstream 403")
+
+        self.agent.query = fail_llm
+        upstream = self.client.post(url, json=body)
+        self.assertEqual(upstream.status_code, 502)
+        self.assertIn("upstream 403", upstream.json()["detail"])
 
     def test_bad_inputs(self):
         doc_url = f"{self.base}/{self.create_corpus()}/documents"
@@ -315,15 +337,33 @@ class ApiTests(unittest.TestCase):
     def test_search_agent_initialization(self):
         retriever = Mock()
         retriever.retrieve.return_value = []
-        app = create_app(corpus_manager=self.manager, retriever=retriever)
+        baseline = Mock(spec=FragmentIndex)
+        baseline.search.return_value = []
+        app = create_app(corpus_manager=self.manager, retriever=retriever, baseline=baseline)
 
         with TestClient(app) as client:
             corpus_id = client.post(self.base, json={"name": "Регламенты"}).json()["id"]
-            response = client.post("/api/v1/search", json={"message": "Вопрос", "corpus_id": corpus_id})
+            rag_resp = client.post("/api/v1/search", json={"message": "Вопрос", "corpus_id": corpus_id})
+            bm25_resp = client.post(
+                "/api/v1/search",
+                json={"message": "Вопрос", "corpus_id": corpus_id, "method": "bm25"},
+            )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["refused"])
+        self.assertEqual(rag_resp.status_code, 200)
+        self.assertTrue(rag_resp.json()["refused"])
+        self.assertEqual(bm25_resp.status_code, 200)
+        self.assertTrue(bm25_resp.json()["refused"])
         retriever.retrieve.assert_called_once()
+        baseline.search.assert_called_once()
+
+        with TestClient(create_app(corpus_manager=self.manager, retriever=retriever)) as client:
+            corpus_id = client.post(self.base, json={"name": "Только RAG"}).json()["id"]
+            unavailable = client.post(
+                "/api/v1/search",
+                json={"message": "Вопрос", "corpus_id": corpus_id, "method": "bm25"},
+            )
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertEqual(unavailable.json()["detail"], "Поиск BM25 не подключён")
 
     def test_swagger(self):
         self.assertEqual(self.client.get("/docs").status_code, 200)

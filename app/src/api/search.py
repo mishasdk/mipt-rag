@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from ..search import SearchRequest
+from ..search import InvalidModelError, LLMError, RetrieverUnavailableError, SearchRequest
 from .dependencies import Agent, FragmentSearch, Manager
 from .schemas.common import NOT_FOUND, UNAVAILABLE
 from .schemas.search import FragmentOut, FragmentSearchBody, SearchBody, SearchResponseOut
@@ -16,11 +16,18 @@ router = APIRouter(tags=["Поиск"])
     response_description="Ответ со ссылками или обоснованный отказ",
 )
 def search(body: SearchBody, manager: Manager, agent: Agent):
-    """Передаёт агенту текст вопроса, ID корпуса и разрешение на внешний поиск."""
+    """Передаёт агенту текст вопроса, ID корпуса, метод поиска (rag/bm25), модель LLM и разрешение на внешний поиск."""
     if manager.get_corpus(body.corpus_id) is None:
         raise HTTPException(404, "Корпус не найден")
 
-    return agent.query(SearchRequest(**body.model_dump()))
+    try:
+        return agent.query(SearchRequest(**body.model_dump()))
+    except InvalidModelError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RetrieverUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except LLMError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post(

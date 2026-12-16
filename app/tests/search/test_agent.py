@@ -3,7 +3,14 @@ import json
 import pytest
 
 from src.data import DocumentLocation, Fragment
-from src.search import REFUSAL_MESSAGE, RagSearchAgent, SearchRequest, WebSource
+from src.search import (
+    REFUSAL_MESSAGE,
+    RagSearchAgent,
+    RetrieverUnavailableError,
+    SearchRequest,
+    WebSource,
+    build_search_components,
+)
 from src.search.config import AgentSettings
 from src.search.contracts import ExternalFragment
 from src.search.llm import LLMError
@@ -379,3 +386,72 @@ def test_meta_refusal_claims_become_refusal():
     assert response.refused
     assert response.message == REFUSAL_MESSAGE
     assert response.citations == ()
+
+
+def test_agent_switches_between_rag_and_bm25_fragment_index():
+    class FakeFragmentIndex:
+        """Имитирует DbBm25Index: реализует только FragmentIndex.search (без .retrieve)."""
+
+        def __init__(self, frags):
+            self.frags = frags
+            self.calls = []
+
+        def search(self, corpus_id, query, *, limit):
+            self.calls.append((corpus_id, query, limit))
+            return self.frags
+
+    rag_retriever = FakeRetriever([Fragment("r1", "Ответ из гибридного RAG.", LOC_1)])
+    bm25_index = FakeFragmentIndex([Fragment("b1", "Ответ из BM25.", LOC_2)])
+    llm = FakeLLM(
+        [
+            {"answerable": True, "claims": [{"text": "Из RAG.", "sources": ["L1"]}]},
+            {"answerable": True, "claims": [{"text": "Из BM25.", "sources": ["L1"]}]},
+        ]
+    )
+    agent = build_search_components(
+        rag_retriever, bm25_retriever=bm25_index, llm=llm, external=None
+    ).agent
+
+    rag_resp = agent.query(SearchRequest("Вопрос?", "c1", method="rag"))
+    bm25_resp = agent.query(SearchRequest("Вопрос?", "c1", method="bm25"))
+
+    assert rag_resp.citations[0].source == LOC_1
+    assert bm25_resp.citations[0].source == LOC_2
+    assert rag_retriever.calls == [("c1", "Вопрос?", 5)]
+    assert bm25_index.calls == [("c1", "Вопрос?", 5)]
+
+
+def test_unavailable_search_method_raises():
+    rag_only = RagSearchAgent(FakeRetriever([]), FakeLLM(NO_ANSWER))
+    with pytest.raises(RetrieverUnavailableError) as exc_bm25:
+        rag_only.query(SearchRequest("Вопрос?", "c1", method="bm25"))
+    assert exc_bm25.value.method == "bm25"
+
+    bm25_only = RagSearchAgent(None, FakeLLM(NO_ANSWER), bm25_retriever=FakeRetriever([]))
+    with pytest.raises(RetrieverUnavailableError) as exc_rag:
+        bm25_only.query(SearchRequest("Вопрос?", "c1", method="rag"))
+    assert exc_rag.value.method == "rag"
+
+
+def test_agent_forwards_requested_model_to_llm():
+    seen_models = []
+
+    class ModelAwareLLM:
+        def complete(self, messages, *, json_output=False, model=None):
+            seen_models.append((json_output, model))
+            if not json_output:
+                return "TCP"
+            if len(seen_models) == 1:
+                return json.dumps(NO_ANSWER)
+            return json.dumps(WIKI_ANSWER)
+
+    agent = make_agent(ModelAwareLLM(), external=wiki())
+    response = agent.query(
+        SearchRequest("Что такое TCP?", "c1", allow_external=True, model="google/gemini-2.5-flash")
+    )
+    assert not response.refused
+    assert seen_models == [
+        (True, "google/gemini-2.5-flash"),
+        (False, "google/gemini-2.5-flash"),
+        (True, "google/gemini-2.5-flash"),
+    ]
