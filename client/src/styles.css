@@ -289,6 +289,18 @@ dialog label, dialog p { color: var(--text-muted); font-size: 13px; }
   font: inherit;
   font-size: 14px;
 }
+@media (forced-colors: none) {
+  .corpus-chip, .input-row select {
+    appearance: none;
+    padding-right: 30px;
+    background-image:
+      linear-gradient(45deg, transparent 40%, currentColor 40% 60%, transparent 60%),
+      linear-gradient(-45deg, transparent 40%, currentColor 40% 60%, transparent 60%);
+    background-position: right 15px center, right 10px center;
+    background-size: 5px 5px;
+    background-repeat: no-repeat;
+  }
+}
 .create-form { margin: 20px 0 14px; }
 dialog section { border-top: 1px solid var(--border); margin-top: 22px; padding-top: 16px; }
 .file-picker { position: relative; overflow: hidden; }
