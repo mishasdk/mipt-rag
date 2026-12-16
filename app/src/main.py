@@ -15,8 +15,10 @@ def init_components(
     retriever: RagRetriever | None,
     baseline: FragmentIndex | None,
 ) -> None:
-    if search_agent is None and retriever is not None:
-        search_agent = build_search_components(retriever).agent
+    if search_agent is None and (retriever is not None or baseline is not None):
+        search_agent = build_search_components(
+            retriever, bm25_retriever=baseline
+        ).agent
 
     app.state.corpus_manager = corpus_manager
     app.state.search_agent = search_agent

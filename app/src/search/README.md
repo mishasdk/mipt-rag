@@ -5,15 +5,33 @@
 у каждого утверждения есть ссылка на источник. Если подтверждений нет, возвращает отказ.
 
 ```python
+from src.data.factory import build_data_components
+from src.search import SearchRequest, build_search_components
+
+data = build_data_components()
+search = build_search_components(data.fragments, bm25_retriever=data.baseline)
+
+# Гибридный поиск (pgvector + FTS):
+rag_resp = search.agent.query(
+    SearchRequest("Сколько дней отпуска?", corpus_id, allow_external=True, method="rag")
+)
+# Лексический BM25 по тем же чанкам:
+bm25_resp = search.agent.query(
+    SearchRequest("Сколько дней отпуска?", corpus_id, allow_external=True, method="bm25")
+)
+```
+
+Без PostgreSQL (только файловый BM25 из `data/Dataset_A.zip`):
+
+```python
 from src.rag import build_bm25_rag_components
 from src.search import SearchRequest, build_search_components
 
-rag = build_bm25_rag_components("Dataset_A")
-search = build_search_components(rag.retriever)
+bm25 = build_bm25_rag_components("Dataset_A")
+search = build_search_components(bm25_retriever=bm25.retriever)
 response = search.agent.query(
-    SearchRequest("Сколько дней отпуска?", "Dataset_A", allow_external=True)
+    SearchRequest("Сколько дней отпуска?", "Dataset_A", allow_external=True, method="bm25")
 )
-response.refused, response.message, response.citations
 ```
 
 ## Как это устроено
@@ -40,7 +58,8 @@ response.refused, response.message, response.citations
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
 | `LLM_BASE_URL` | `http://localhost:11434/v1` | OpenAI-совместимый API (Ollama, vLLM, LM Studio, OpenRouter…) |
-| `LLM_MODEL` | `qwen3:8b` | Имя модели |
+| `LLM_MODEL` | `qwen3:8b` | Модель по умолчанию (можно переопределить полем `model` в `SearchRequest` / `/api/v1/search`) |
+| `LLM_MODELS` | — | Опциональный белый список моделей через запятую; если пусто — допускается любая модель провайдера |
 | `LLM_API_KEY` | — | Ключ, если нужен (только через окружение, не в репозиторий) |
 | `LLM_TEMPERATURE` | `0` | Детерминированность ответов на повторных запросах |
 | `LLM_MAX_TOKENS` / `LLM_TIMEOUT` | `2048` / `120` | |
@@ -66,17 +85,24 @@ response.refused, response.message, response.citations
    LLM_API_KEY=sk-or-...
    ```
 
-2. Задать один вопрос поверх лексического индекса `Bm25Index` (`src.data.baseline`):
+2. Задать один вопрос в режиме `bm25` или `rag`:
 
    ```bash
-   python notebooks/search/ask.py "В какие дни выплачивается заработная плата?"
-   python notebooks/search/ask.py --external --show-fragments "Что такое OpenVPN?"
+   # Файловый BM25 (без PostgreSQL):
+   python notebooks/search/ask.py --method bm25 "В какие дни выплачивается заработная плата?"
+   python notebooks/search/ask.py --method bm25 --external --show-fragments "Что такое OpenVPN?"
+
+   # Гибридный RAG из PostgreSQL (pgvector + FTS) и BM25 из PostgreSQL:
+   python notebooks/search/ask.py --method rag "В какие дни выплачивается заработная плата?"
+   python notebooks/search/ask.py --method bm25 --from-db "В какие дни выплачивается заработная плата?"
    ```
 
 3. Прогнать все 30 контрольных вопросов и посчитать метрики:
 
    ```bash
-   python notebooks/search/run_eval.py
+   python notebooks/search/run_eval.py --method bm25           # файловый BM25
+   python notebooks/search/run_eval.py --method rag            # гибридный RAG (PostgreSQL)
+   python notebooks/search/run_eval.py --method bm25 --from-db # BM25 из PostgreSQL
    python eval/evaluate.py data/eval/eval_questions_A.jsonl runs/<файл>.jsonl
    ```
 

@@ -24,8 +24,25 @@ class LLMError(RuntimeError):
     """LLM недоступна или вернула некорректный ответ."""
 
 
+class InvalidModelError(ValueError):
+    """Запрошенная модель не входит в разрешённый список `LLM_MODELS`."""
+
+    def __init__(self, model: str, allowed: Sequence[str]) -> None:
+        self.model = model
+        self.allowed = tuple(allowed)
+        super().__init__(
+            f"Модель {model!r} не разрешена. Доступны: {', '.join(self.allowed)}"
+        )
+
+
 class LLMClient(Protocol):
-    def complete(self, messages: Sequence[ChatMessage], *, json_output: bool = False) -> str:
+    def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_output: bool = False,
+        model: str | None = None,
+    ) -> str:
         """Возвращает текст ответа модели."""
         ...
 
@@ -63,9 +80,19 @@ class OpenAICompatibleLLM:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = client or httpx.Client(timeout=settings.timeout, headers=headers)
 
-    def complete(self, messages: Sequence[ChatMessage], *, json_output: bool = False) -> str:
+    def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_output: bool = False,
+        model: str | None = None,
+    ) -> str:
+        selected_model = (model or "").strip() or self._settings.model
+        if self._settings.allowed_models and selected_model not in self._settings.allowed_models:
+            raise InvalidModelError(selected_model, self._settings.allowed_models)
+
         payload: dict = {
-            "model": self._settings.model,
+            "model": selected_model,
             "messages": list(messages),
             "temperature": self._settings.temperature,
             "max_tokens": self._settings.max_tokens,
