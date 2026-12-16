@@ -40,7 +40,7 @@ response = search.agent.query(
 
 1. `retriever.retrieve(corpus_id, question, limit=SEARCH_AGENT_LOCAL_TOP_K)`: локальные фрагменты `L1..Ln`.
 2. LLM отвечает **только по локальным фрагментам**. Если ответ полный (`complete: true`), он возвращается сразу, Википедия не вызывается.
-3. Если локально отказ, фрагментов нет или ответ неполный (`complete: false`) и `allow_external=True`: LLM выделяет из **только вопроса** 1–3 коротких понятия/запроса (текст документов во внешний источник не уходит), `WikipediaSearch` находит статьи и берёт их вступления (для коротких вступлений добирает начало основного текста до 1200 символов): `W1..Wn`. LLM отвечает второй раз по `L*` + `W*` (при противоречии приоритет у локальных документов).
+3. Если локально отказ, фрагментов нет или ответ неполный (`complete: false`) и `allow_external=True`: LLM выделяет из **только вопроса** 1–3 коротких понятия/запроса (текст документов во внешний источник не уходит), `WikipediaSearch` находит статьи и берёт их вступления (для коротких вступлений добирает начало основного текста до 1200 символов): `W1..Wn`. LLM отвечает второй раз по `L*` + `W*` (при противоречии локального документа и Википедии приоритет у локального документа; при противоречии двух локальных документов указываются обе версии со ссылками и отмечается более новая редакция/приказ).
    Любой сбой Википедии (таймаут, 429/5xx, нет сети) пишется в лог, и сохраняется локальный результат (частичный ответ или отказ).
 
 На каждом шаге ответа LLM получает фрагменты внутри `<source id="...">` (текст документов считается
@@ -52,6 +52,25 @@ response = search.agent.query(
 
 `SearchResponse.message` — утверждения ответа подряд, `citations` — пары «утверждение → источник»
 (`DocumentLocation` или `WebSource`).
+
+## HTTP API (`POST /api/v1/search`)
+
+Ручка принимает все параметры выбора режима, внешнего источника и модели:
+
+```json
+{
+  "corpus_id": "<id корпуса>",
+  "message": "В какие дни выплачивается заработная плата?",
+  "allow_external": false,
+  "method": "rag",
+  "model": "openai/gpt-4o-mini"
+}
+```
+
+- `method` — `"rag"` (по умолчанию, гибридный pgvector + FTS) или `"bm25"` (лексический `DbBm25Index`).
+- `allow_external` — разрешить добор сведений из русской Википедии (по умолчанию `false`).
+- `model` — опциональное переопределение `LLM_MODEL` на конкретный запрос (если в `.env` задан `LLM_MODELS`, модель проверяется по этому списку).
+- Коды ошибок: `400` — модель не из `LLM_MODELS`, `404` — корпус не найден, `502` — ошибка внешнего провайдера LLM, `503` — модуль поиска или выбранный метод (`rag`/`bm25`) не подключён.
 
 ## Переменные окружения
 
@@ -85,7 +104,7 @@ response = search.agent.query(
    LLM_API_KEY=sk-or-...
    ```
 
-2. Задать один вопрос в режиме `bm25` или `rag`:
+2. Задать один вопрос в режиме `bm25` или `rag` (при желании переопределив модель через `--model`):
 
    ```bash
    # Файловый BM25 (без PostgreSQL):
@@ -93,16 +112,16 @@ response = search.agent.query(
    python notebooks/search/ask.py --method bm25 --external --show-fragments "Что такое OpenVPN?"
 
    # Гибридный RAG из PostgreSQL (pgvector + FTS) и BM25 из PostgreSQL:
-   python notebooks/search/ask.py --method rag "В какие дни выплачивается заработная плата?"
+   python notebooks/search/ask.py --method rag --model openai/gpt-4o-mini "В какие дни выплачивается заработная плата?"
    python notebooks/search/ask.py --method bm25 --from-db "В какие дни выплачивается заработная плата?"
    ```
 
 3. Прогнать все 30 контрольных вопросов и посчитать метрики:
 
    ```bash
-   python notebooks/search/run_eval.py --method bm25           # файловый BM25
-   python notebooks/search/run_eval.py --method rag            # гибридный RAG (PostgreSQL)
-   python notebooks/search/run_eval.py --method bm25 --from-db # BM25 из PostgreSQL
+   python notebooks/search/run_eval.py --method bm25                              # файловый BM25
+   python notebooks/search/run_eval.py --method rag --model google/gemini-2.5-flash # гибридный RAG (PostgreSQL)
+   python notebooks/search/run_eval.py --method bm25 --from-db                    # BM25 из PostgreSQL
    python eval/evaluate.py data/eval/eval_questions_A.jsonl runs/<файл>.jsonl
    ```
 
