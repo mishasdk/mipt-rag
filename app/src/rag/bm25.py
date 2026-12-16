@@ -1,11 +1,16 @@
 """Подключение лексического BM25 (`src.data.baseline`) к контракту `RagRetriever`."""
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
+from time import perf_counter
 
 from ..data import Fragment, FragmentIndex
 from ..data.baseline import Bm25Index
+from ..logger import elapsed_ms
 from .contracts import RagComponents, RagRetriever
+
+logger = logging.getLogger(__name__)
 
 
 class FragmentIndexRetriever:
@@ -48,16 +53,16 @@ class Bm25Retriever:
     def retrieve(
         self, corpus_id: str, query: str, *, limit: int | None = None
     ) -> Sequence[Fragment]:
-        if self._fixed_index is not None:
-            if corpus_id != self._fixed_index.corpus_id:
-                return []
-            return self._fixed_index.retrieve(query, limit=limit)
-
+        started = perf_counter()
         index = self._indices.get(corpus_id)
-        if index is None:
+        if index is None and self._fixed_index is None:
             index = Bm25Index(corpus_id, data_dir=self._data_dir)
             self._indices[corpus_id] = index
-        return index.retrieve(query, limit=limit)
+        fragments = index.retrieve(query, limit=limit) if index is not None else []
+        logger.info("rag.bm25", extra={"fields": {
+            "corpus_id": corpus_id, "fragments": len(fragments), "duration_ms": elapsed_ms(started),
+        }})
+        return fragments
 
 
 def build_bm25_rag_components(

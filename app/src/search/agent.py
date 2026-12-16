@@ -5,8 +5,10 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import perf_counter
 
 from ..data import DocumentLocation, Fragment, FragmentIndex
+from ..logger import elapsed_ms
 from ..rag import FragmentIndexRetriever, RagRetriever
 from .config import AgentSettings
 from .contracts import (
@@ -114,6 +116,19 @@ class RagSearchAgent:
         raise ValueError(f"Неизвестный метод поиска: {method!r}")
 
     def query(self, request: SearchRequest) -> SearchResponse:
+        started = perf_counter()
+        logger.info("search.started", extra={"fields": {
+            "corpus_id": request.corpus_id, "allow_external": request.allow_external,
+            "method": request.method,
+        }})
+        response = self._query(request)
+        logger.info("search.completed", extra={"fields": {
+            "refused": response.refused, "citations": len(response.citations),
+            "duration_ms": elapsed_ms(started),
+        }})
+        return response
+
+    def _query(self, request: SearchRequest) -> SearchResponse:
         question = request.message.strip()
         if not question:
             return _refusal()
@@ -131,10 +146,20 @@ class RagSearchAgent:
 
         # 2. Локально ответа нет или он неполный — идём во внешний источник.
         #    Локальные фрагменты остаются в контексте, чтобы собрать ответ из обоих.
+        started = perf_counter()
         external = self._search_external(question, model=model)
+        logger.info("search.external", extra={"fields": {
+            "fragments": len(external), "duration_ms": elapsed_ms(started),
+        }})
         if not external:
             return local_result.response
-        combined = self._answer(question, self._build_sources(local, external), model=model)
+        try:
+            combined = self._answer(question, self._build_sources(local, external), model=model)
+        except LLMError:
+            if local_result.response.refused:
+                raise
+            logger.warning("search.combined_failed", exc_info=True)
+            return local_result.response
         if combined.response.refused and not local_result.response.refused:
             return local_result.response
         return combined.response
@@ -173,7 +198,7 @@ class RagSearchAgent:
             try:
                 found = list(self._external.search(query, limit=per_query))
             except Exception:  # noqa: BLE001 — внешний источник не должен ронять ответ
-                logger.warning("External source failed for query %r, keeping local result", query, exc_info=True)
+                logger.warning("search.external_failed", exc_info=True)
                 continue
             if found:
                 batches.append(found)
@@ -208,7 +233,7 @@ class RagSearchAgent:
                 model=model,
             )
         except LLMError:
-            logger.warning("Query rewrite failed, using original question", exc_info=True)
+            logger.warning("search.rewrite_failed", exc_info=True)
             return [question]
 
         cleaned = _THINK_RE.sub("", raw).strip()
@@ -309,7 +334,7 @@ def _extract_json(raw: str) -> dict | None:
 def _parse_answer(raw: str, sources: dict[str, _Source]) -> _AnswerResult:
     data = _extract_json(raw)
     if data is None:
-        logger.warning("LLM answer is not valid JSON, refusing: %.200s", raw)
+        logger.warning("search.invalid_json")
         return _AnswerResult(_refusal(), complete=False)
     if data.get("answerable") is False:
         return _AnswerResult(_refusal(), complete=False)
@@ -335,7 +360,7 @@ def _parse_answer(raw: str, sources: dict[str, _Source]) -> _AnswerResult:
                 refs.append(sources[key].ref)
         if not text or not refs or _META_REFUSAL_RE.search(text):
             # Утверждение без проверяемой ссылки или мета-отказ в ответ не попадает.
-            logger.info("Dropping unsupported or refusal claim: %.200s", text)
+            logger.debug("search.claim_dropped")
             continue
         texts.append(text)
         citations += [Citation(claim=text, source=ref) for ref in refs]

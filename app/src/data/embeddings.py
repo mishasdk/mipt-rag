@@ -4,12 +4,17 @@
 не голый content. Для моделей E5 префиксы `passage: ` и `query: ` добавляются здесь.
 """
 
+import logging
 from collections.abc import Sequence
+from time import perf_counter
 from typing import Protocol
 
 import httpx
 
+from ..logger import elapsed_ms
 from .config import IndexingSettings
+
+logger = logging.getLogger(__name__)
 
 _PASSAGE_PREFIX = "passage: "
 _QUERY_PREFIX = "query: "
@@ -80,9 +85,12 @@ class LocalSentenceTransformerEmbedder:
 
     def _load(self):
         if self._model is None:
+            started = perf_counter()
+            logger.info("embeddings.loading", extra={"fields": {"dimension": self._dim}})
             from sentence_transformers import SentenceTransformer
 
             self._model = SentenceTransformer(self._model_name, device="cpu")
+            logger.info("embeddings.ready", extra={"fields": {"duration_ms": elapsed_ms(started)}})
         return self._model
 
 

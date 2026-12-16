@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "app"))
 from src.data.config import IndexingSettings  # noqa: E402
 from src.data.contracts import DataComponents, IndexReport  # noqa: E402
 from src.data.factory import build_data_components  # noqa: E402
+from src.logger import init_logger  # noqa: E402
 
 
 def resolve_archive(archive: Path | None, settings: IndexingSettings) -> Path:
@@ -48,6 +49,7 @@ def load_corpus(
 
 
 def main(argv: list[str] | None = None) -> int:
+    init_logger()
     parser = argparse.ArgumentParser(description="Индексирует zip-архив в корпус из настроек.")
     parser.add_argument("--archive", type=Path, default=None, help="Путь к zip вместо DATASET_ARCHIVE")
     parser.add_argument("--report", type=Path, default=None, help="Куда записать отчёт индексации")

@@ -1,6 +1,7 @@
 """Хранилище корпусов: архив заменяет корпус, один файл добавляется или удаляется отдельно."""
 
 import json
+import logging
 import re
 import threading
 import zipfile
@@ -14,12 +15,15 @@ from uuid import uuid4
 from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
 
+from ..logger import elapsed_ms
 from .chunker import chunk_blocks
 from .cleaner import clean_blocks
 from .config import IndexingSettings
 from .contracts import Corpus, Document, IndexFailure, IndexReport
 from .embeddings import EmbeddingClient
 from .parsers import EmptyDocumentError, UnsupportedFormatError, parse_bytes
+
+logger = logging.getLogger(__name__)
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -65,6 +69,7 @@ class CorpusStore:
                 "INSERT INTO corpora (id, name) VALUES (%s, %s)",
                 (corpus.id, corpus.name),
             )
+        logger.info("corpus.created", extra={"fields": {"corpus_id": corpus.id}})
         return corpus
 
     def get_corpus(self, corpus_id: str) -> Corpus | None:
@@ -98,6 +103,7 @@ class CorpusStore:
                 ).fetchone()
             if row is None:
                 raise KeyError(corpus_id)
+            logger.info("corpus.renamed", extra={"fields": {"corpus_id": corpus_id}})
             return Corpus(row[0], row[1])
 
     def delete_corpus(self, corpus_id: str) -> None:
@@ -110,6 +116,7 @@ class CorpusStore:
             if deleted.rowcount == 0:
                 raise KeyError(corpus_id)
             self._changed(corpus_id)
+            logger.info("corpus.deleted", extra={"fields": {"corpus_id": corpus_id}})
 
     def get_document(self, corpus_id: str, document_id: str) -> Document | None:
         with self._pool.connection() as conn:
@@ -179,6 +186,7 @@ class CorpusStore:
                 raise KeyError(document_id)
             if filename != current.filename and self._filename_taken(corpus_id, filename):
                 raise DocumentExistsError(filename)
+            started = perf_counter()
             try:
                 rows = self._prepare_chunks(filename, content, {})
                 status, error = "indexed", None
@@ -188,6 +196,11 @@ class CorpusStore:
                 document_id, corpus_id, filename, content, status, error, rows
             )
             self._changed(corpus_id)
+            level = logging.INFO if status == "indexed" else logging.WARNING
+            logger.log(level, "document.replaced", extra={"fields": {
+                "corpus_id": corpus_id, "document_id": document_id, "status": status,
+                "chunks": len(rows), "duration_ms": elapsed_ms(started),
+            }})
             return Document(document_id, corpus_id, filename, status, error)
 
     def delete_document(self, corpus_id: str, document_id: str) -> None:
@@ -201,6 +214,7 @@ class CorpusStore:
             if deleted.rowcount == 0:
                 raise KeyError(document_id)
             self._changed(corpus_id)
+            logger.info("document.deleted", extra={"fields": {"corpus_id": corpus_id, "document_id": document_id}})
 
     def ingest_archive(self, corpus_id: str, archive: Path) -> IndexReport:
         """Заменяет содержимое корпуса документами из архива.
@@ -216,17 +230,23 @@ class CorpusStore:
             try:
                 reason = self._reject_archive(Path(archive))
                 if reason is not None:
+                    logger.warning("archive.rejected", extra={"fields": {"corpus_id": corpus_id}})
                     report = IndexReport(0, (IndexFailure(source_name, reason),))
                     self._save_run(corpus_id, source_name, report, perf_counter() - started)
                     return report
 
                 titles, files = _read_archive(Path(archive))
+                logger.info("archive.started", extra={"fields": {"corpus_id": corpus_id, "files": len(files)}})
                 self._set_progress(corpus_id, 0, len(files))
                 self._clear_documents(corpus_id)
                 indexed, failures = self._index_files(corpus_id, titles, files)
                 report = IndexReport(indexed, tuple(failures))
                 self._save_run(corpus_id, source_name, report, perf_counter() - started)
                 self._changed(corpus_id)
+                logger.info("archive.completed", extra={"fields": {
+                    "corpus_id": corpus_id, "indexed": indexed, "failed": len(failures),
+                    "duration_ms": elapsed_ms(started),
+                }})
                 return report
             finally:
                 self._clear_progress(corpus_id)
@@ -372,14 +392,23 @@ class CorpusStore:
         content: bytes,
         titles: dict[str, str],
     ) -> Document:
+        started = perf_counter()
         document_id = str(uuid4())
         try:
             rows = self._prepare_chunks(filename, content, titles)
         except Exception as exc:
             error = _error_text(exc)
+            logger.warning("document.failed", extra={"fields": {
+                "corpus_id": corpus_id, "document_id": document_id,
+                "error_type": type(exc).__name__, "duration_ms": elapsed_ms(started),
+            }})
             self._insert_document(document_id, corpus_id, filename, content, "failed", error, ())
             return Document(document_id, corpus_id, filename, "failed", error)
         self._insert_document(document_id, corpus_id, filename, content, "indexed", None, rows)
+        logger.info("document.indexed", extra={"fields": {
+            "corpus_id": corpus_id, "document_id": document_id,
+            "chunks": len(rows), "duration_ms": elapsed_ms(started),
+        }})
         return Document(document_id, corpus_id, filename, "indexed", None)
 
     def _prepare_chunks(

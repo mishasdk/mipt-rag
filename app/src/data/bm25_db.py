@@ -4,15 +4,20 @@
 леммы `pymorphy3`, токены от 3 символов. Второй чанкер не используется.
 """
 
+import logging
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import perf_counter
 
 from psycopg_pool import ConnectionPool
 from rank_bm25 import BM25Okapi
 
+from ..logger import elapsed_ms
 from .baseline import tokenize
 from .contracts import DocumentLocation, Fragment
+
+logger = logging.getLogger(__name__)
 
 _K1 = 1.5
 _B = 0.75
@@ -63,15 +68,14 @@ class DbBm25Index:
             self._cache.pop(corpus_id, None)
 
     def search(self, corpus_id: str, query: str, *, limit: int) -> Sequence[Fragment]:
+        started = perf_counter()
         if limit <= 0:
             return []
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
         ready = self._ready(corpus_id)
-        if ready.bm25 is None:
-            return []
-        scores = ready.bm25.get_scores(query_tokens)
+        scores = ready.bm25.get_scores(query_tokens) if ready.bm25 is not None else []
         ranked = sorted(
             (
                 (float(score), index)
@@ -80,6 +84,10 @@ class DbBm25Index:
             ),
             key=lambda item: (-item[0], item[1]),
         )
+        logger.info("rag.bm25", extra={"fields": {
+            "corpus_id": corpus_id, "fragments": min(len(ranked), limit), "limit": limit,
+            "duration_ms": elapsed_ms(started),
+        }})
         return [
             _fragment(corpus_id, ready.chunks[index], score)
             for score, index in ranked[:limit]
