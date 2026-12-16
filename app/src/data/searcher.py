@@ -1,13 +1,18 @@
 """Гибридный поиск: косинус pgvector и русский полнотекстовый индекс, слияние RRF."""
 
+import logging
 import re
 from collections.abc import Sequence
+from time import perf_counter
 
 from psycopg_pool import ConnectionPool
 
+from ..logger import elapsed_ms
 from .config import IndexingSettings
 from .contracts import DocumentLocation, Fragment
 from .embeddings import EmbeddingClient
+
+logger = logging.getLogger(__name__)
 
 _FTS_CLEAN_RE = re.compile(r"[^\w\s-]", re.UNICODE)
 
@@ -78,12 +83,14 @@ class HybridSearcher:
         self._settings = settings
 
     def search(self, corpus_id: str, query: str, *, limit: int) -> Sequence[Fragment]:
+        started = perf_counter()
         if limit <= 0 or not query.strip():
             return []
         query_text = _fts_query(query)
         if not query_text:
             return []
         vector = self._embedder.embed_query(query)
+        embedding_ms = elapsed_ms(started)
         with self._pool.connection() as conn:
             rows = conn.execute(
                 _HYBRID_SQL,
@@ -98,6 +105,10 @@ class HybridSearcher:
                     "limit": limit,
                 },
             ).fetchall()
+        logger.info("rag.hybrid", extra={"fields": {
+            "corpus_id": corpus_id, "fragments": len(rows), "limit": limit,
+            "embedding_ms": embedding_ms, "duration_ms": elapsed_ms(started),
+        }})
         return [_fragment(corpus_id, row) for row in rows]
 
     def retrieve(

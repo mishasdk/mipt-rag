@@ -36,6 +36,20 @@ export interface Answer {
   citations: { claim: string; source: Source }[];
 }
 
+export const searchMethods = { rag: 'RAG', bm25: 'BM25' };
+export const searchModels = {
+  'openai/gpt-4o-mini': 'GPT-4o mini',
+  'google/gemma-3-4b-it': 'Gemma 3 4B',
+  'mistralai/ministral-3b-2512': 'Ministral 3B',
+  'meta-llama/llama-3.2-3b-instruct': 'Llama 3.2 3B',
+};
+
+export interface SearchOptions {
+  method: keyof typeof searchMethods;
+  model: keyof typeof searchModels;
+  allow_external: boolean;
+}
+
 const base = '/api/v1';
 const documentsPath = (corpusId: string) =>
   `/corpora/${encodeURIComponent(corpusId)}/documents`;
@@ -93,40 +107,20 @@ export const api = {
       await request(documentsPath(corpusId), { method: 'POST', body })
     ).json();
   },
-  async archiveProgress(corpusId: string): Promise<IngestProgress> {
+  async archiveProgress(corpusId: string, signal: AbortSignal): Promise<IngestProgress> {
     return (
-      await request(`${documentsPath(corpusId)}/archive/progress`)
+      await request(`${documentsPath(corpusId)}/archive/progress`, { signal })
     ).json();
   },
-  async uploadArchive(
-    corpusId: string,
-    file: File,
-    onProgress?: (processed: number, total: number) => void,
-  ): Promise<IndexReport> {
-    let timer: number | undefined;
-    if (onProgress) {
-      const poll = async () => {
-        try {
-          const progress = await this.archiveProgress(corpusId);
-          onProgress(progress.processed, progress.total);
-        } catch {
-          // Индексация ещё не началась или запрос прогресса не успел.
-        }
-      };
-      timer = window.setInterval(() => void poll(), 400);
-    }
+  async uploadArchive(corpusId: string, file: File): Promise<IndexReport> {
     const body = new FormData();
     body.append('file', file);
-    try {
-      return (
-        await request(`${documentsPath(corpusId)}/archive`, {
-          method: 'POST',
-          body,
-        })
-      ).json();
-    } finally {
-      if (timer !== undefined) window.clearInterval(timer);
-    }
+    return (
+      await request(`${documentsPath(corpusId)}/archive`, {
+        method: 'POST',
+        body,
+      })
+    ).json();
   },
   async remove(corpusId: string, id: string) {
     await request(documentPath(corpusId, id), { method: 'DELETE' });
@@ -134,11 +128,12 @@ export const api = {
   async search(
     corpusId: string,
     message: string,
+    options: SearchOptions,
     signal: AbortSignal,
   ): Promise<Answer> {
     return (
       await request('/search', {
-        ...jsonPost({ corpus_id: corpusId, message }),
+        ...jsonPost({ corpus_id: corpusId, message, ...options }),
         signal,
       })
     ).json();

@@ -1,8 +1,8 @@
 from fastapi import APIRouter, HTTPException
 
-from ..search import InvalidModelError, LLMError, RetrieverUnavailableError, SearchRequest
+from ..search import InvalidModelError, RetrieverUnavailableError, SearchRequest
 from .dependencies import Agent, FragmentSearch, Manager
-from .schemas.common import NOT_FOUND, UNAVAILABLE
+from .schemas.common import NOT_FOUND, UNAVAILABLE, ErrorResponse
 from .schemas.search import FragmentOut, FragmentSearchBody, SearchBody, SearchResponseOut
 
 router = APIRouter(tags=["Поиск"])
@@ -12,7 +12,10 @@ router = APIRouter(tags=["Поиск"])
     "/search",
     response_model=SearchResponseOut,
     summary="Задать вопрос по корпусу",
-    responses={**NOT_FOUND, **UNAVAILABLE},
+    responses={
+        **NOT_FOUND, **UNAVAILABLE,
+        502: {"model": ErrorResponse, "description": "Не удалось получить ответ от модели"},
+    },
     response_description="Ответ со ссылками или обоснованный отказ",
 )
 def search(body: SearchBody, manager: Manager, agent: Agent):
@@ -26,8 +29,6 @@ def search(body: SearchBody, manager: Manager, agent: Agent):
         raise HTTPException(400, str(exc)) from exc
     except RetrieverUnavailableError as exc:
         raise HTTPException(503, str(exc)) from exc
-    except LLMError as exc:
-        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post(
