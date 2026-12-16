@@ -24,6 +24,9 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Variable not set}@db:5432/rag_${FASTAPI_ENV:-development}
+      HF_HOME: /cache/huggingface
+    volumes:
+      - hf-cache:/cache/huggingface
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:
@@ -47,3 +50,4 @@ services:
 
 volumes:
   rag-db-data:
+  hf-cache:

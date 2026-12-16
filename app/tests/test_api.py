@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.data import Corpus, CorpusManager, Document, DocumentLocation
+from src.data import Corpus, CorpusManager, Document, DocumentLocation, Fragment, IndexFailure, IndexReport
 from src.main import create_app
 from src.search import Citation, SearchRequest, SearchResponse, WebSource
 
@@ -204,6 +204,56 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 503)
             self.assertEqual(response.json()["detail"], "Модуль поиска не подключён")
 
+    def test_ingest_archive(self):
+        corpus_id = self.create_corpus()
+        url = f"{self.base}/{corpus_id}/documents/archive"
+        seen = {}
+
+        def ingest_archive(target_id, archive):
+            seen["corpus_id"] = target_id
+            seen["name"] = Path(archive).name
+            seen["size"] = Path(archive).stat().st_size
+            return IndexReport(1, (IndexFailure("bad.txt", "пусто"),))
+
+        self.manager.ingest_archive = ingest_archive
+        response = self.client.post(url, files={"file": ("корпус.zip", b"zip-bytes")})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"indexed_documents": 1, "failures": [{"filename": "bad.txt", "reason": "пусто"}]},
+        )
+        self.assertEqual(seen, {"corpus_id": corpus_id, "name": "корпус.zip", "size": 9})
+        self.assertEqual(self.client.post(url, files={"file": ("note.txt", b"text")}).status_code, 415)
+
+        plain = MemoryCorpora()
+        with TestClient(create_app(corpus_manager=plain)) as client:
+            created = client.post(self.base, json={"name": "Пустой"}).json()["id"]
+            rejected = client.post(
+                f"{self.base}/{created}/documents/archive",
+                files={"file": ("corpus.zip", b"zip-bytes")},
+            )
+            self.assertEqual(rejected.status_code, 503)
+            self.assertEqual(rejected.json()["detail"], "Загрузка архива не подключена")
+
+    def test_archive_progress(self):
+        corpus_id = self.create_corpus()
+        url = f"{self.base}/{corpus_id}/documents/archive/progress"
+
+        class Progress:
+            processed = 2
+            total = 5
+
+        self.manager.ingest_progress = lambda corpus_id: Progress()
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"processed": 2, "total": 5})
+
+        plain = MemoryCorpora()
+        with TestClient(create_app(corpus_manager=plain)) as client:
+            created = client.post(self.base, json={"name": "Пустой"}).json()["id"]
+            missing = client.get(f"{self.base}/{created}/documents/archive/progress")
+            self.assertEqual(missing.status_code, 503)
+
     def test_archive_only_manager(self):
         manager = Mock(spec=CorpusManager)
         manager.list_documents.return_value = []
@@ -219,6 +269,48 @@ class ApiTests(unittest.TestCase):
                 client.delete(docs + "/doc"),
             ):
                 self.assertEqual(response.status_code, 503)
+
+    def test_fragment_search_selects_bm25_or_rag(self):
+        class RecordingIndex:
+            def __init__(self):
+                self.calls = []
+
+            def search(self, corpus_id, query, *, limit):
+                self.calls.append((corpus_id, query, limit))
+                return [
+                    Fragment(
+                        "chunk-1",
+                        "Текст фрагмента",
+                        DocumentLocation(corpus_id, "doc", "pay.txt", "Оплата, абз. 1–1"),
+                        1.5,
+                    )
+                ]
+
+        bm25 = RecordingIndex()
+        rag = RecordingIndex()
+        app = create_app(corpus_manager=self.manager, retriever=rag, baseline=bm25)
+        with TestClient(app) as client:
+            corpus_id = client.post(self.base, json={"name": "Регламенты"}).json()["id"]
+            body = {"corpus_id": corpus_id, "query": "  зарплата  ", "limit": 2}
+            lexical = client.post("/api/v1/fragments", json=dict(body, method="bm25"))
+            hybrid = client.post("/api/v1/fragments", json=dict(body, method="rag"))
+            missing = client.post("/api/v1/fragments", json=dict(body, method="bm25", corpus_id="missing"))
+
+        self.assertEqual(lexical.status_code, 200)
+        self.assertEqual(lexical.json()[0]["source"]["locator"], "Оплата, абз. 1–1")
+        self.assertEqual(bm25.calls, [(corpus_id, "зарплата", 2)])
+        self.assertEqual(rag.calls, [(corpus_id, "зарплата", 2)])
+        self.assertEqual(hybrid.json()[0]["text"], "Текст фрагмента")
+        self.assertEqual(missing.status_code, 404)
+
+        with TestClient(create_app(corpus_manager=self.manager)) as client:
+            corpus_id = client.post(self.base, json={"name": "Пустой"}).json()["id"]
+            response = client.post(
+                "/api/v1/fragments",
+                json={"corpus_id": corpus_id, "query": "вопрос", "method": "rag"},
+            )
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["detail"], "Поиск фрагментов RAG не подключён")
 
     def test_search_agent_initialization(self):
         retriever = Mock()
@@ -236,10 +328,19 @@ class ApiTests(unittest.TestCase):
     def test_swagger(self):
         self.assertEqual(self.client.get("/docs").status_code, 200)
 
-        schema = self.client.get("/openapi.json").json()["paths"]
+        document = self.client.get("/openapi.json").json()
+        schema = document["paths"]
         self.assertTrue(all(path.startswith("/api/v1/") for path in schema))
         operations = [operation for path in schema.values() for operation in path.values()]
-        self.assertEqual(len(operations), 13)
+        self.assertEqual(len(operations), 16)
+        fragments = schema["/api/v1/fragments"]["post"]
+        self.assertEqual(fragments["summary"], "Найти фрагменты")
+        body_ref = fragments["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        body_name = body_ref.rsplit("/", 1)[-1]
+        self.assertEqual(document["components"]["schemas"][body_name]["properties"]["method"]["enum"], ["bm25", "rag"])
+        archive = schema[self.base + "/{corpus_id}/documents/archive"]["post"]
+        self.assertEqual(archive["summary"], "Загрузить архив документов")
+        self.assertIn("multipart/form-data", archive["requestBody"]["content"])
         for operation in operations:
             self.assertTrue(operation["tags"] and operation["summary"] and operation["description"])
 

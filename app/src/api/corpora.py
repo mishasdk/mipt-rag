@@ -4,7 +4,7 @@ from .dependencies import Manager
 from .schemas.common import NOT_FOUND, UNAVAILABLE
 from .schemas.corpora import CorpusName, CorpusOut
 
-router = APIRouter(prefix="/corpora", tags=["Корпуса"], responses=UNAVAILABLE)
+router = APIRouter(prefix="/corpora", tags=["Корпусы"], responses=UNAVAILABLE)
 
 
 @router.post("", response_model=CorpusOut, status_code=201, summary="Создать корпус")
@@ -15,7 +15,7 @@ def create_corpus(body: CorpusName, manager: Manager):
 
 @router.get("", response_model=list[CorpusOut], summary="Получить список корпусов")
 def list_corpora(manager: Manager):
-    """Возвращает доступные корпуса для выбора в чате."""
+    """Возвращает доступные корпусы для выбора в чате."""
     return manager.list_corpora()
 
 

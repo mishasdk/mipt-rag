@@ -40,7 +40,7 @@ function App() {
           className="btn-clear"
           onClick={openManager}
         >
-          Корпуса
+          Корпусы
         </button>
       </header>
 
