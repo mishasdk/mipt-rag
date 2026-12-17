@@ -1,13 +1,11 @@
 import argparse
 import json
-
 from http.client import HTTPException
 from pathlib import Path
 from time import perf_counter  # Измеряем длительность монотонным таймером.
 from typing import Any
 from urllib.parse import urlsplit  # Проверяем схему и адрес перед прогоном.
 from urllib.request import Request, urlopen  # Отправляем POST без зависимостей.
-
 
 # Описание структур
 JsonRecord = dict[str, Any]
@@ -68,7 +66,7 @@ def evaluate(gold: RecordsById, responses: RecordsById) -> EvaluationRows:
 
     Returns:
         Строки отчета в порядке gold со статусами, фрагментами и метриками
-        попадания и полноты для каждого вопроса.
+        попадания HitRate@5 и полноты Recall@5 для каждого вопроса.
 
     Raises:
         ValueError: В ответах встречается идентификатор, которого нет в gold.
@@ -249,21 +247,6 @@ def run_http(gold: RecordsById, ask_url: str, output: Path) -> None:
             stream.flush()
 
 def main() -> None:
-    """Разбирает аргументы командной строки и печатает сводку оценки.
-
-    Args:
-        Нет параметров. Аргументы считываются из командной строки.
-
-    Returns:
-        None. Сводка печатается в стандартный вывод в формате JSON.
-
-    Raises:
-        SystemExit: Запрошена справка или переданы некорректные аргументы.
-        OSError: Входной файл не удалось прочитать или выходной создать
-            либо записать.
-        ValueError: Входные данные или адрес прогона не прошли проверку.
-        KeyError: В данных пропущено поле, нужное для запроса или оценки.
-    """
     parser = argparse.ArgumentParser(description="Оценка прогона RAG")
     parser.add_argument("gold", type=Path)
     parser.add_argument("responses", type=Path, help="JSONL ответов")
