@@ -5,14 +5,17 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import perf_counter
 
-from ..data import DocumentLocation, Fragment
-from ..rag import RagRetriever
+from ..data import DocumentLocation, Fragment, FragmentIndex
+from ..logger import elapsed_ms
+from ..rag import FragmentIndexRetriever, RagRetriever
 from .config import AgentSettings
 from .contracts import (
     Citation,
     ExternalFragment,
     ExternalSearch,
+    SearchMethod,
     SearchRequest,
     SearchResponse,
     WebSource,
@@ -64,55 +67,129 @@ class _AnswerResult:
     complete: bool
 
 
+class RetrieverUnavailableError(RuntimeError):
+    """Запрошенный способ поиска (`rag` или `bm25`) не подключён."""
+
+    def __init__(self, method: SearchMethod) -> None:
+        self.method = method
+        label = "BM25" if method == "bm25" else "RAG"
+        super().__init__(f"Поиск {label} не подключён")
+
+
+def _as_retriever(source: RagRetriever | FragmentIndex | None) -> RagRetriever | None:
+    if source is None:
+        return None
+    if callable(getattr(source, "retrieve", None)):
+        return source  # type: ignore[return-value]
+    if callable(getattr(source, "search", None)):
+        return FragmentIndexRetriever(source)  # type: ignore[arg-type]
+    raise TypeError(f"Ожидался RagRetriever или FragmentIndex, получено {type(source).__name__}")
+
+
 class RagSearchAgent:
-    """Реализация контракта SearchAgent."""
+    """Реализация контракта SearchAgent с поддержкой режимов `rag` и `bm25`."""
 
     def __init__(
         self,
-        retriever: RagRetriever,
+        retriever: RagRetriever | FragmentIndex | None,
         llm: LLMClient,
         external: ExternalSearch | None = None,
         settings: AgentSettings | None = None,
+        *,
+        bm25_retriever: RagRetriever | FragmentIndex | None = None,
     ) -> None:
-        self._retriever = retriever
+        self._retriever = _as_retriever(retriever)
+        self._bm25_retriever = _as_retriever(bm25_retriever)
         self._llm = llm
         self._external = external
         self._settings = settings or AgentSettings()
 
+    def _select_retriever(self, method: SearchMethod) -> RagRetriever:
+        if method == "rag":
+            if self._retriever is None:
+                raise RetrieverUnavailableError("rag")
+            return self._retriever
+        if method == "bm25":
+            if self._bm25_retriever is None:
+                raise RetrieverUnavailableError("bm25")
+            return self._bm25_retriever
+        raise ValueError(f"Неизвестный метод поиска: {method!r}")
+
     def query(self, request: SearchRequest) -> SearchResponse:
+        started = perf_counter()
+        logger.info("search.started", extra={"fields": {
+            "corpus_id": request.corpus_id, "allow_external": request.allow_external,
+            "method": request.method,
+        }})
+        response = self._query(request)
+        logger.info("search.completed", extra={"fields": {
+            "refused": response.refused, "citations": len(response.citations),
+            "duration_ms": elapsed_ms(started),
+        }})
+        return response
+
+    def _query(self, request: SearchRequest) -> SearchResponse:
         question = request.message.strip()
         if not question:
             return _refusal()
 
+        retriever = self._select_retriever(request.method)
+        model = (request.model or "").strip() or None
+
         # 1. Сначала отвечаем только по локальному корпусу.
-        local = self._retriever.retrieve(
+        local = retriever.retrieve(
             request.corpus_id, question, limit=self._settings.local_top_k
         )
-        local_result = self._answer(question, self._build_sources(local, []))
+        local_result = self._answer(question, self._build_sources(local, []), model=model)
         if (not local_result.response.refused and local_result.complete) or not request.allow_external:
             return local_result.response
 
         # 2. Локально ответа нет или он неполный — идём во внешний источник.
         #    Локальные фрагменты остаются в контексте, чтобы собрать ответ из обоих.
-        external = self._search_external(question)
+        started = perf_counter()
+        external = self._search_external(question, model=model)
+        logger.info("search.external", extra={"fields": {
+            "fragments": len(external), "duration_ms": elapsed_ms(started),
+        }})
         if not external:
             return local_result.response
-        combined = self._answer(question, self._build_sources(local, external))
+        try:
+            combined = self._answer(question, self._build_sources(local, external), model=model)
+        except LLMError:
+            if local_result.response.refused:
+                raise
+            logger.warning("search.combined_failed", exc_info=True)
+            return local_result.response
         if combined.response.refused and not local_result.response.refused:
             return local_result.response
         return combined.response
 
-    def _answer(self, question: str, sources: list[_Source]) -> _AnswerResult:
+    def _complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_output: bool = False,
+        model: str | None = None,
+    ) -> str:
+        if model is None:
+            return self._llm.complete(messages, json_output=json_output)
+        return self._llm.complete(messages, json_output=json_output, model=model)
+
+    def _answer(
+        self, question: str, sources: list[_Source], *, model: str | None = None
+    ) -> _AnswerResult:
         if not sources:
             return _AnswerResult(_refusal(), complete=False)
-        raw = self._llm.complete(_answer_messages(question, sources), json_output=True)
+        raw = self._complete(_answer_messages(question, sources), json_output=True, model=model)
         return _parse_answer(raw, {source.id: source for source in sources})
 
-    def _search_external(self, question: str) -> list[ExternalFragment]:
+    def _search_external(
+        self, question: str, *, model: str | None = None
+    ) -> list[ExternalFragment]:
         """Внешний поиск. Любой сбой не мешает ответу по локальной базе."""
         if self._external is None:
             return []
-        queries = self._external_queries(question)
+        queries = self._external_queries(question, model=model)
         limit = self._settings.external_top_k
         per_query = limit if len(queries) == 1 else max(2, limit)
 
@@ -121,7 +198,7 @@ class RagSearchAgent:
             try:
                 found = list(self._external.search(query, limit=per_query))
             except Exception:  # noqa: BLE001 — внешний источник не должен ронять ответ
-                logger.warning("External source failed for query %r, keeping local result", query, exc_info=True)
+                logger.warning("search.external_failed", exc_info=True)
                 continue
             if found:
                 batches.append(found)
@@ -143,19 +220,20 @@ class RagSearchAgent:
                     return merged
         return merged
 
-    def _external_queries(self, question: str) -> list[str]:
+    def _external_queries(self, question: str, *, model: str | None = None) -> list[str]:
         """Поисковые запросы для внешнего источника строятся только из вопроса пользователя."""
         if not self._settings.rewrite_external_query:
             return [question]
         try:
-            raw = self._llm.complete(
+            raw = self._complete(
                 [
                     {"role": "system", "content": EXTERNAL_QUERY_SYSTEM_PROMPT},
                     {"role": "user", "content": question},
-                ]
+                ],
+                model=model,
             )
         except LLMError:
-            logger.warning("Query rewrite failed, using original question", exc_info=True)
+            logger.warning("search.rewrite_failed", exc_info=True)
             return [question]
 
         cleaned = _THINK_RE.sub("", raw).strip()
@@ -256,7 +334,7 @@ def _extract_json(raw: str) -> dict | None:
 def _parse_answer(raw: str, sources: dict[str, _Source]) -> _AnswerResult:
     data = _extract_json(raw)
     if data is None:
-        logger.warning("LLM answer is not valid JSON, refusing: %.200s", raw)
+        logger.warning("search.invalid_json")
         return _AnswerResult(_refusal(), complete=False)
     if data.get("answerable") is False:
         return _AnswerResult(_refusal(), complete=False)
@@ -282,7 +360,7 @@ def _parse_answer(raw: str, sources: dict[str, _Source]) -> _AnswerResult:
                 refs.append(sources[key].ref)
         if not text or not refs or _META_REFUSAL_RE.search(text):
             # Утверждение без проверяемой ссылки или мета-отказ в ответ не попадает.
-            logger.info("Dropping unsupported or refusal claim: %.200s", text)
+            logger.debug("search.claim_dropped")
             continue
         texts.append(text)
         citations += [Citation(claim=text, source=ref) for ref in refs]

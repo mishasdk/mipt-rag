@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from src.search.config import LLMSettings
-from src.search.llm import LLMError, OpenAICompatibleLLM
+from src.search.llm import InvalidModelError, LLMError, OpenAICompatibleLLM
 
 
 def _llm_with_transport(handler, **overrides) -> OpenAICompatibleLLM:
@@ -101,3 +101,31 @@ def test_llm_settings_from_env_strips_whitespace(monkeypatch):
     assert settings.api_key == "sk-live-123"
     assert settings.reasoning_effort is None
     assert settings.retries == 3
+
+
+def test_external_llm_overrides_model_and_checks_allowlist(monkeypatch):
+    seen_models = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_models.append(json.loads(request.content.decode("utf-8"))["model"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    llm = _llm_with_transport(
+        handler,
+        model="openai/gpt-4o-mini",
+        allowed_models=("openai/gpt-4o-mini", "google/gemini-2.5-flash"),
+    )
+    assert llm.complete([{"role": "user", "content": "hi"}], model="google/gemini-2.5-flash") == "ok"
+    assert seen_models == ["google/gemini-2.5-flash"]
+
+    with pytest.raises(InvalidModelError, match="unknown/model"):
+        llm.complete([{"role": "user", "content": "hi"}], model="unknown/model")
+
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setenv("LLM_MODELS", "google/gemini-2.5-flash, qwen/qwen3-8b, google/gemini-2.5-flash")
+    parsed = LLMSettings.from_env()
+    assert parsed.allowed_models == (
+        "openai/gpt-4o-mini",
+        "google/gemini-2.5-flash",
+        "qwen/qwen3-8b",
+    )

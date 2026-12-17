@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, errorText, originalUrl, type Answer, type Corpus } from './api';
+import {
+  api, errorText, originalUrl, searchMethods, searchModels,
+  type Answer, type Corpus, type SearchOptions,
+} from './api';
+import type { Indexing } from './useIndexing';
 
 interface Turn {
   id: number;
@@ -12,6 +16,7 @@ interface Turn {
 interface Props {
   corpora: Corpus[];
   active?: Corpus;
+  indexing: Indexing;
   onSelect: (id: string) => void;
   onManage: () => void;
   loading: boolean;
@@ -56,6 +61,7 @@ function Sources({ citations }: Pick<Answer, 'citations'>) {
 export function Chat({
   corpora,
   active,
+  indexing,
   onSelect,
   onManage,
   loading,
@@ -64,6 +70,11 @@ export function Chat({
 }: Props) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [text, setText] = useState('');
+  const [options, setOptions] = useState<SearchOptions>({
+    allow_external: false,
+    method: 'rag',
+    model: 'openai/gpt-4o-mini',
+  });
   const requests = useRef(new Map<string, AbortController>());
   const nextId = useRef(0);
   const scroll = useRef<HTMLDivElement>(null);
@@ -100,7 +111,7 @@ export function Chat({
     let result: Pick<Turn, 'answer' | 'error'>;
     try {
       result = {
-        answer: await api.search(corpusId, question, controller.signal),
+        answer: await api.search(corpusId, question, options, controller.signal),
       };
     } catch (e) {
       result = {
@@ -141,7 +152,7 @@ export function Chat({
             {active ? (
               <p>Задайте вопрос по документам выбранного корпуса.</p>
             ) : loading ? (
-              <p>Загружаем корпуса…</p>
+              <p>Загружаем корпусы…</p>
             ) : (
               !error && (
                 <p>
@@ -222,23 +233,80 @@ export function Chat({
           />
 
           <div className="composer-row">
-            <select
-              className="corpus-chip"
-              aria-label="Корпус для поиска"
-              value={active?.id ?? ''}
-              disabled={!corpora.length}
-              onChange={(e) => onSelect(e.target.value)}
-            >
-              {!corpora.length && <option value="">Корпус не выбран</option>}
-              {corpora.map((c) => (
-                <option
-                  key={c.id}
-                  value={c.id}
+            <div className="composer-options">
+              <div
+                className="corpus-chip"
+                title={indexing.label || active?.name}
+              >
+                {indexing.label && (
+                  <span
+                    key={active?.id}
+                    className="corpus-fill"
+                    style={{ width: `${indexing.percent ?? 0}%` }}
+                    aria-hidden="true"
+                  />
+                )}
+                <select
+                  aria-label="Корпус для поиска"
+                  aria-describedby={indexing.label ? 'indexing-progress' : undefined}
+                  value={active?.id ?? ''}
+                  disabled={!corpora.length}
+                  onChange={(e) => onSelect(e.target.value)}
                 >
-                  {c.name}
-                </option>
-              ))}
-            </select>
+                  {!corpora.length && <option value="">Корпус не выбран</option>}
+                  {corpora.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+                {indexing.label && (
+                  <span
+                    id="indexing-progress"
+                    className="corpus-percent"
+                    role="progressbar"
+                    aria-label="Индексация корпуса"
+                    aria-valuenow={indexing.percent ?? undefined}
+                    aria-valuetext={indexing.label}
+                  >
+                    {indexing.percent === null ? '…' : `${indexing.percent}%`}
+                  </span>
+                )}
+              </div>
+              <label
+                className="wiki-toggle"
+                title="Искать в Википедии, если в корпусе недостаточно сведений"
+              >
+                <input
+                  type="checkbox"
+                  checked={options.allow_external}
+                  onChange={(e) =>
+                    setOptions({ ...options, allow_external: e.target.checked })
+                  }
+                />
+                Wikipedia
+              </label>
+              <select
+                aria-label="Тип поиска"
+                value={options.method}
+                onChange={(e) =>
+                  setOptions({ ...options, method: e.target.value as SearchOptions['method'] })
+                }
+              >
+                {Object.entries(searchMethods).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+              <select
+                aria-label="Модель"
+                value={options.model}
+                onChange={(e) =>
+                  setOptions({ ...options, model: e.target.value as SearchOptions['model'] })
+                }
+              >
+                {Object.entries(searchModels).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </div>
             <div className="spacer" />
             {visible.length > 0 && (
               <button

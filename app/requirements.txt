@@ -10,8 +10,17 @@ httpx==0.28.1
 # tests/
 pytest==9.2.0
 
-# лексический индекс docx
+# PostgreSQL + pgvector
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+pgvector==0.5.1
+
+# локальные эмбеддинги (EMBEDDING_PROVIDER=local)
+sentence-transformers==6.3.0
+
+# разбор документов и лексический индекс
 python-docx==1.2.0
+pymupdf==1.26.7
 rank-bm25==0.2.2
 pymorphy3==2.0.6
 pymorphy3-dicts-ru==2.4.417150.4580142

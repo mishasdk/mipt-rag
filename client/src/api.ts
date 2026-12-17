@@ -11,6 +11,16 @@ export interface CorpusDocument {
   index_error: string | null;
 }
 
+export interface IndexReport {
+  indexed_documents: number;
+  failures: { filename: string; reason: string }[];
+}
+
+export interface IngestProgress {
+  processed: number;
+  total: number;
+}
+
 type Source =
   | {
       corpus_id: string;
@@ -24,6 +34,20 @@ export interface Answer {
   message: string;
   refused: boolean;
   citations: { claim: string; source: Source }[];
+}
+
+export const searchMethods = { rag: 'RAG', bm25: 'BM25' };
+export const searchModels = {
+  'openai/gpt-4o-mini': 'GPT-4o mini',
+  'google/gemma-3-4b-it': 'Gemma 3 4B',
+  'mistralai/ministral-3b-2512': 'Ministral 3B',
+  'meta-llama/llama-3.2-3b-instruct': 'Llama 3.2 3B',
+};
+
+export interface SearchOptions {
+  method: keyof typeof searchMethods;
+  model: keyof typeof searchModels;
+  allow_external: boolean;
 }
 
 const base = '/api/v1';
@@ -83,17 +107,33 @@ export const api = {
       await request(documentsPath(corpusId), { method: 'POST', body })
     ).json();
   },
+  async archiveProgress(corpusId: string, signal: AbortSignal): Promise<IngestProgress> {
+    return (
+      await request(`${documentsPath(corpusId)}/archive/progress`, { signal })
+    ).json();
+  },
+  async uploadArchive(corpusId: string, file: File): Promise<IndexReport> {
+    const body = new FormData();
+    body.append('file', file);
+    return (
+      await request(`${documentsPath(corpusId)}/archive`, {
+        method: 'POST',
+        body,
+      })
+    ).json();
+  },
   async remove(corpusId: string, id: string) {
     await request(documentPath(corpusId, id), { method: 'DELETE' });
   },
   async search(
     corpusId: string,
     message: string,
+    options: SearchOptions,
     signal: AbortSignal,
   ): Promise<Answer> {
     return (
       await request('/search', {
-        ...jsonPost({ corpus_id: corpusId, message }),
+        ...jsonPost({ corpus_id: corpusId, message, ...options }),
         signal,
       })
     ).json();

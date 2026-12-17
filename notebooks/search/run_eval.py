@@ -1,13 +1,18 @@
-"""Прогон контрольных вопросов через агента с лексическим поиском BM25 (`src.data.baseline`).
+"""Прогон контрольных вопросов через агента в режиме `bm25` или `rag`.
 
 Модель берётся из `.env` или переменных окружения (см. `.env.example`).
 Ответы пишутся в формате `eval/evaluate.py`:
 
-    python notebooks/search/run_eval.py                      # -> runs/<модель>-<время>.jsonl
-    python eval/evaluate.py data/eval/eval_questions_A.jsonl runs/<файл>.jsonl
+    # Файловый BM25 (без PostgreSQL):
+    python notebooks/search/run_eval.py --method bm25
 
-Контракт SearchResponse не содержит найденных фрагментов и статуса внешнего источника,
-поэтому прогон оборачивает retriever и внешний поиск и записывает их сам.
+    # Гибридный RAG (PostgreSQL + pgvector + FTS):
+    python notebooks/search/run_eval.py --method rag
+
+    # BM25 из PostgreSQL по тем же чанкам (для прямого сравнения с rag):
+    python notebooks/search/run_eval.py --method bm25 --from-db
+
+    python eval/evaluate.py data/eval/eval_questions_A.jsonl runs/<файл>.jsonl
 """
 
 import argparse
@@ -25,7 +30,7 @@ sys.path.insert(0, str(ROOT / "app"))
 load_dotenv(ROOT / ".env", override=False)
 
 from src.data import DocumentLocation  # noqa: E402
-from src.rag import build_bm25_rag_components  # noqa: E402
+from src.rag import FragmentIndexRetriever, build_bm25_rag_components  # noqa: E402
 from src.search import SearchRequest, build_external_search, build_search_components  # noqa: E402
 from src.search.config import LLMSettings  # noqa: E402
 
@@ -59,10 +64,15 @@ class RecordingExternal:
         return result
 
 
+def _eval_doc_id(source: DocumentLocation) -> str:
+    """В eval_questions_A.jsonl ожидаются ID вида `A-HR-006` (stem имени файла)."""
+    return Path(source.filename).stem if source.filename else source.document_id
+
+
 def source_record(source, claim):
     if isinstance(source, DocumentLocation):
         return {
-            "doc_id": source.document_id,
+            "doc_id": _eval_doc_id(source),
             "source_type": "local",
             "excerpt": claim,
             "url": None,
@@ -77,32 +87,71 @@ def source_record(source, claim):
     }
 
 
+def _resolve_db_corpus_id(corpora, target: str) -> str:
+    found = corpora.get_corpus(target)
+    if found is not None:
+        return found.id
+    all_corpora = list(corpora.list_corpora())
+    for corpus in all_corpora:
+        if corpus.name == target:
+            return corpus.id
+    names = ", ".join(f"{c.name} ({c.id})" for c in all_corpora) or "нет корпусов"
+    raise SystemExit(f"Корпус {target!r} не найден в PostgreSQL. Доступны: {names}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Прогон контрольных вопросов через RagSearchAgent + BM25"
+        description="Прогон контрольных вопросов через RagSearchAgent (bm25 или rag)"
     )
     parser.add_argument(
         "gold", type=Path, nargs="?", default=ROOT / "data" / "eval" / "eval_questions_A.jsonl"
     )
-    parser.add_argument("out", type=Path, nargs="?", help="по умолчанию runs/<модель>-<время>.jsonl")
-    parser.add_argument("--dataset-name", default="Dataset_A", help="имя корпуса в data/")
+    parser.add_argument(
+        "out", type=Path, nargs="?", help="по умолчанию runs/<метод>-<модель>-<время>.jsonl"
+    )
+    parser.add_argument("--method", choices=("bm25", "rag"), default="bm25")
+    parser.add_argument("--model", default=None, help="модель LLM (переопределяет LLM_MODEL из .env)")
+    parser.add_argument(
+        "--from-db",
+        action="store_true",
+        help="брать корпус и BM25 из PostgreSQL (для --method rag включается автоматически)",
+    )
+    parser.add_argument("--dataset-name", default="Dataset_A", help="имя или ID корпуса")
     parser.add_argument("--data-dir", type=Path, default=None, help="каталог с датасетами (по умолчанию data/)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.ERROR)
 
+    use_db = args.method == "rag" or args.from_db
+    if use_db:
+        from src.data.factory import build_data_components
+
+        data = build_data_components()
+        corpus_id = _resolve_db_corpus_id(data.corpora, args.dataset_name)
+        rag_rec = RecordingRetriever(data.fragments)
+        bm25_rec = RecordingRetriever(FragmentIndexRetriever(data.baseline))
+        source_label = f"PostgreSQL ({args.method})"
+    else:
+        corpus_id = args.dataset_name
+        rag_rec = None
+        bm25_rec = RecordingRetriever(
+            build_bm25_rag_components(args.dataset_name, data_dir=args.data_dir).retriever
+        )
+        source_label = "файловый BM25"
+
+    active_rec = rag_rec if args.method == "rag" else bm25_rec
+
     llm = LLMSettings.from_env()
+    selected_model = args.model or llm.model
     if args.out is None:
-        name = re.sub(r"[^\w.-]+", "_", llm.model)
-        args.out = ROOT / "runs" / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
-    print(f"Корпус: {args.dataset_name} (BM25)")
-    print(f"LLM: {llm.model} @ {llm.base_url} (ключ: {'задан' if llm.api_key else 'нет'})")
+        name = re.sub(r"[^\w.-]+", "_", selected_model)
+        args.out = ROOT / "runs" / f"{args.method}-{name}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    print(f"Корпус: {args.dataset_name} -> {corpus_id} [{source_label}]")
+    print(f"LLM: {selected_model} @ {llm.base_url} (ключ: {'задан' if llm.api_key else 'нет'})")
     print(f"Результаты: {args.out}\n")
 
-    rag = build_bm25_rag_components(args.dataset_name, data_dir=args.data_dir)
-    retriever = RecordingRetriever(rag.retriever)
     raw_external = build_external_search()
     external = RecordingExternal(raw_external) if raw_external is not None else None
-    agent = build_search_components(retriever, external=external).agent
+    agent = build_search_components(rag_rec, bm25_retriever=bm25_rec, external=external).agent
 
     questions = [
         json.loads(line) for line in args.gold.read_text("utf-8").splitlines() if line.strip()
@@ -114,10 +163,17 @@ def main() -> None:
             if external is not None:
                 external.status = "not_called" if allow_external else "disabled"
             ext_status = "disabled"
+            active_rec.last = []
             started = time.perf_counter()
             try:
                 response = agent.query(
-                    SearchRequest(q["question"], args.dataset_name, allow_external)
+                    SearchRequest(
+                        q["question"],
+                        corpus_id,
+                        allow_external,
+                        method=args.method,
+                        model=args.model,
+                    )
                 )
                 status = "insufficient_evidence" if response.refused else "answered"
                 answer = "" if response.refused else response.message
@@ -134,13 +190,13 @@ def main() -> None:
                 "sources": sources,
                 "retrieved": [
                     {
-                        "doc_id": f.source.document_id,
+                        "doc_id": _eval_doc_id(f.source),
                         "source_type": "local",
                         "rank": i,
                         "score": f.score,
                         "excerpt": f.text[:300],
                     }
-                    for i, f in enumerate(retriever.last, 1)
+                    for i, f in enumerate(active_rec.last, 1)
                 ],
                 "external_source": {"used": ext_status == "ok", "status": ext_status},
                 "latency_ms": latency,

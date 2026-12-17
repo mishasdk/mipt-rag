@@ -12,6 +12,7 @@ import {
   type Corpus,
   type CorpusDocument,
 } from './api';
+import type { Indexing } from './useIndexing';
 import { useList } from './useList';
 
 const statusLabels = {
@@ -29,74 +30,117 @@ function stillIndexing(documents: CorpusDocument[]) {
 
 interface FilesProps {
   corpus: Corpus;
+  indexing: Indexing;
   busy: boolean;
   setBusy: (busy: boolean) => void;
 }
 
-function Documents({ corpus, busy, setBusy }: FilesProps) {
+function Documents({ corpus, indexing, busy, setBusy }: FilesProps) {
+  const { label, report, upload } = indexing;
+  const inProgress = Boolean(label);
+  const locked = busy || inProgress;
   const load = useCallback(
     (signal: AbortSignal) => api.documents(corpus.id, signal),
-    [corpus],
+    [corpus, inProgress, indexing.processed],
   );
   const list = useList(load, stillIndexing);
   const [error, setError] = useState('');
-  const [activity, setActivity] = useState('');
-
-  async function change(action: () => Promise<unknown>, activity: string) {
-    setError('');
-    setActivity(activity);
-    setBusy(true);
-    try {
-      await action();
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      list.refresh();
-      setActivity('');
-      setBusy(false);
-    }
-  }
+  const [deleting, setDeleting] = useState(false);
 
   function uploadFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (file) {
-      void change(() => api.upload(corpus.id, file), 'Загружаем файл…');
+      setError('');
+      void upload(file, 'file');
     }
   }
 
-  function deleteFile(doc: CorpusDocument) {
-    const prompt = `Удалить файл «${doc.filename}» из корпуса «${corpus.name}»?`;
-    if (window.confirm(prompt)) {
-      void change(() => api.remove(corpus.id, doc.id), 'Удаляем файл…');
+  function uploadArchive(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const prompt = `Архив заменит документы корпуса «${corpus.name}». Продолжить?`;
+    if (!window.confirm(prompt)) return;
+    setError('');
+    void upload(file, 'archive');
+  }
+
+  async function deleteFile(doc: CorpusDocument) {
+    if (!window.confirm(`Удалить файл «${doc.filename}» из корпуса «${corpus.name}»?`)) return;
+    setError('');
+    setDeleting(true);
+    setBusy(true);
+    try {
+      await api.remove(corpus.id, doc.id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      list.refresh();
+      setDeleting(false);
+      setBusy(false);
     }
   }
+
+  const indexed = list.items.filter((doc) => doc.index_status === 'indexed').length;
+  const total = list.items.length;
+  const finished = !list.loading && !list.error && total > 0 && !stillIndexing(list.items);
+  const summary = indexed === total
+    ? `Индексация 100% · в индексе ${indexed} из ${total}`
+    : `Индексация завершена · в индексе ${indexed} из ${total} · ошибок ${total - indexed}`;
 
   return (
     <section aria-label="Состав корпуса">
+      {(label || finished) && (
+        <p className="indexing-status" role="status">
+          {label || summary}
+        </p>
+      )}
       <div className="section-head">
         <h3>Файлы корпуса</h3>
-        <label className="file-picker btn-secondary">
-          Добавить файл
-          <input
-            type="file"
-            aria-label="Добавить файл"
-            disabled={busy}
-            onChange={uploadFile}
-          />
-        </label>
+        <div className="section-actions">
+          <label className="file-picker btn-secondary">
+            Загрузить архив
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              aria-label="Загрузить архив"
+              disabled={locked}
+              onChange={uploadArchive}
+            />
+          </label>
+          <label className="file-picker btn-secondary">
+            Добавить файл
+            <input
+              type="file"
+              aria-label="Добавить файл"
+              disabled={locked}
+              onChange={uploadFile}
+            />
+          </label>
+        </div>
       </div>
 
-      {(activity || list.loading) && (
-        <p role="status">{activity || 'Загружаем список…'}</p>
+      {(deleting || (list.loading && !inProgress)) && (
+        <p role="status">{deleting ? 'Удаляем файл…' : 'Загружаем список…'}</p>
       )}
 
-      {error && (
+      {report && report.failures.length > 0 && (
+        <ul className="archive-report" role="alert">
+          {report.failures.map((item, index) => (
+            <li key={index}>
+              {item.filename}: {item.reason}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {(error || indexing.error) && (
         <p
           className="error"
           role="alert"
         >
-          {error}
+          {error || indexing.error}
         </p>
       )}
       {list.error && (
@@ -107,13 +151,13 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
           {list.error}
           <button
             onClick={list.refresh}
-            disabled={busy}
+            disabled={locked}
           >
             Повторить
           </button>
         </div>
       )}
-      {!list.loading && !list.error && !list.items.length && (
+      {!list.loading && !list.error && !list.items.length && !inProgress && (
         <p>В этом корпусе пока нет файлов.</p>
       )}
 
@@ -135,7 +179,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
             </div>
             <button
               className="btn-clear"
-              disabled={busy}
+              disabled={locked}
               aria-label={`Удалить ${doc.filename}`}
               onClick={() => deleteFile(doc)}
             >
@@ -151,6 +195,7 @@ function Documents({ corpus, busy, setBusy }: FilesProps) {
 interface Props {
   corpora: Corpus[];
   active?: Corpus;
+  indexing: Indexing;
   loading: boolean;
   error: string;
   refresh: () => void;
@@ -162,6 +207,7 @@ interface Props {
 export function CorpusManager({
   corpora,
   active,
+  indexing,
   loading,
   error,
   refresh,
@@ -206,7 +252,7 @@ export function CorpusManager({
       }}
     >
       <div className="section-head">
-        <h2 id="manager-title">Корпуса</h2>
+        <h2 id="manager-title">Корпусы</h2>
         <button
           className="btn-clear"
           disabled={busy}
@@ -291,6 +337,7 @@ export function CorpusManager({
         <Documents
           key={active.id}
           corpus={active}
+          indexing={indexing}
           busy={busy || loading}
           setBusy={setBusy}
         />

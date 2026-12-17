@@ -7,6 +7,7 @@ from typing import Protocol, TypedDict
 
 import httpx
 
+from ..logger import elapsed_ms
 from .config import LLMSettings
 
 logger = logging.getLogger(__name__)
@@ -23,9 +24,30 @@ class ChatMessage(TypedDict):
 class LLMError(RuntimeError):
     """LLM недоступна или вернула некорректный ответ."""
 
+    def __init__(self, message: str, *, provider_body: str = "") -> None:
+        self.public_detail = message
+        super().__init__(f"{message} — {provider_body}" if provider_body else message)
+
+
+class InvalidModelError(ValueError):
+    """Запрошенная модель не входит в разрешённый список `LLM_MODELS`."""
+
+    def __init__(self, model: str, allowed: Sequence[str]) -> None:
+        self.model = model
+        self.allowed = tuple(allowed)
+        super().__init__(
+            f"Модель {model!r} не разрешена. Доступны: {', '.join(self.allowed)}"
+        )
+
 
 class LLMClient(Protocol):
-    def complete(self, messages: Sequence[ChatMessage], *, json_output: bool = False) -> str:
+    def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_output: bool = False,
+        model: str | None = None,
+    ) -> str:
         """Возвращает текст ответа модели."""
         ...
 
@@ -42,7 +64,7 @@ def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
 
 
 def _extract_content(raw_content: object) -> str:
-    if isinstance(raw_content, str):
+    if isinstance(raw_content, str) and raw_content.strip():
         return raw_content
     if isinstance(raw_content, list):
         parts = [
@@ -50,7 +72,7 @@ def _extract_content(raw_content: object) -> str:
             for part in raw_content
             if isinstance(part, dict) and isinstance(part.get("text"), str)
         ]
-        if parts:
+        if any(part.strip() for part in parts):
             return "".join(parts)
     raise LLMError("LLM returned empty content")
 
@@ -63,9 +85,19 @@ class OpenAICompatibleLLM:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = client or httpx.Client(timeout=settings.timeout, headers=headers)
 
-    def complete(self, messages: Sequence[ChatMessage], *, json_output: bool = False) -> str:
+    def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_output: bool = False,
+        model: str | None = None,
+    ) -> str:
+        selected_model = (model or "").strip() or self._settings.model
+        if self._settings.allowed_models and selected_model not in self._settings.allowed_models:
+            raise InvalidModelError(selected_model, self._settings.allowed_models)
+
         payload: dict = {
-            "model": self._settings.model,
+            "model": selected_model,
             "messages": list(messages),
             "temperature": self._settings.temperature,
             "max_tokens": self._settings.max_tokens,
@@ -76,46 +108,49 @@ class OpenAICompatibleLLM:
             payload["response_format"] = {"type": "json_object"}
 
         attempts = max(self._settings.retries, 0) + 1
-        last_error: Exception | None = None
-        for attempt in range(attempts):
+        logger.info("llm.started", extra={"fields": {"model": selected_model, "json_output": json_output}})
+        for attempt in range(1, attempts + 1):
+            started = time.perf_counter()
+            fields = {"model": selected_model, "attempt": attempt, "max_attempts": attempts}
             try:
                 response = self._client.post(f"{self._base_url}/chat/completions", json=payload)
-                if response.status_code in _RETRYABLE_STATUS and attempt + 1 < attempts:
-                    last_error = httpx.HTTPStatusError(
-                        f"HTTP {response.status_code}", request=response.request, response=response
-                    )
-                    delay = _retry_delay(response, attempt)
-                    logger.warning(
-                        "LLM returned HTTP %s, retrying in %.1fs (%d/%d)",
-                        response.status_code,
-                        delay,
-                        attempt + 1,
-                        attempts,
-                    )
+                fields["provider_status"] = response.status_code
+                response.raise_for_status()
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                fields.update(error_type=type(exc).__name__, duration_ms=elapsed_ms(started))
+                failed = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+                if attempt < attempts and (failed is None or failed.status_code in _RETRYABLE_STATUS):
+                    delay = _retry_delay(failed, attempt - 1)
+                    logger.warning("llm.retry", extra={"fields": {**fields, "delay_s": delay}})
                     time.sleep(delay)
                     continue
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                return _extract_content(content)
-            except httpx.TransportError as exc:
-                last_error = exc
-                if attempt + 1 < attempts:
-                    delay = _retry_delay(None, attempt)
-                    logger.warning(
-                        "LLM transport error (%s), retrying in %.1fs (%d/%d)",
-                        exc,
-                        delay,
-                        attempt + 1,
-                        attempts,
-                    )
-                    time.sleep(delay)
-            except httpx.HTTPStatusError as exc:
-                snippet = exc.response.text.strip()[:300]
-                detail = f" — {snippet}" if snippet else ""
-                raise LLMError(
-                    f"LLM request failed (HTTP {exc.response.status_code}){detail}"
-                ) from exc
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise LLMError(f"LLM response parse failed: {exc}") from exc
+                logger.error("llm.failed", extra={"fields": fields})
+                if failed is not None:
+                    snippet = failed.text.strip()[:300]
+                    raise LLMError(
+                        f"LLM request failed (HTTP {failed.status_code})", provider_body=snippet
+                    ) from exc
+                raise LLMError(f"LLM request failed after {attempts} attempts") from exc
 
-        raise LLMError(f"LLM request failed after {attempts} attempts: {last_error}") from last_error
+            fields["duration_ms"] = elapsed_ms(started)
+            try:
+                data = response.json()
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        if isinstance(usage.get(key), int):
+                            fields[key] = usage[key]
+                choice = data["choices"][0]
+                reason = choice.get("finish_reason")
+                fields["finish_reason"] = reason if reason in (
+                    None, "stop", "length", "tool_calls", "content_filter", "error", "function_call",
+                ) else "other"
+                content = _extract_content(choice["message"].get("content"))
+            except LLMError:
+                logger.error("llm.empty_content", extra={"fields": fields})
+                raise
+            except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+                logger.error("llm.invalid_response", extra={"fields": fields})
+                raise LLMError("LLM response parse failed") from exc
+            logger.info("llm.completed", extra={"fields": fields})
+            return content

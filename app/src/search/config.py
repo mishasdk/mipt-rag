@@ -28,6 +28,12 @@ def _env_optional(name: str) -> str | None:
     return value.strip()
 
 
+def _env_list(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name) or ""
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return tuple(dict.fromkeys(items))
+
+
 def _env_bool(name: str, default: bool) -> bool:
     return _env(name, "1" if default else "0").lower() in {"1", "true", "yes", "on"}
 
@@ -46,12 +52,18 @@ class LLMSettings:
     json_mode: bool = True
     # Например "none" выключает размышления qwen3 в Ollama. Пусто — параметр не передаётся.
     reasoning_effort: str | None = None
+    # Если задан список LLM_MODELS через запятую, запрос принимает только модели из него (+ LLM_MODEL).
+    allowed_models: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "LLMSettings":
+        model = _env("LLM_MODEL", cls.model)
+        allowed = _env_list("LLM_MODELS")
+        if allowed and model not in allowed:
+            allowed = (model, *allowed)
         return cls(
             base_url=_env("LLM_BASE_URL", cls.base_url).rstrip("/"),
-            model=_env("LLM_MODEL", cls.model),
+            model=model,
             api_key=_env_optional("LLM_API_KEY"),
             temperature=_env_float("LLM_TEMPERATURE", cls.temperature),
             max_tokens=_env_int("LLM_MAX_TOKENS", cls.max_tokens),
@@ -59,6 +71,7 @@ class LLMSettings:
             retries=_env_int("LLM_RETRIES", cls.retries),
             json_mode=_env_bool("LLM_JSON_MODE", cls.json_mode),
             reasoning_effort=_env_optional("LLM_REASONING_EFFORT"),
+            allowed_models=allowed,
         )
 
 

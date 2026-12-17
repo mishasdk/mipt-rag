@@ -98,8 +98,8 @@ class WikipediaSearch:
                     "formatversion": 2,
                 },
             )
-        except ExternalSourceError as exc:
-            logger.warning("Wikipedia extracts unavailable, using excerpts: %s", exc)
+        except ExternalSourceError:
+            logger.warning("wikipedia.extracts_failed", exc_info=True)
             return {}
 
         result = _parse_extract_pages(data)
@@ -131,8 +131,8 @@ class WikipediaSearch:
                     "formatversion": 2,
                 },
             )
-        except ExternalSourceError as exc:
-            logger.warning("Wikipedia extended extract unavailable for %r: %s", title, exc)
+        except ExternalSourceError:
+            logger.warning("wikipedia.extended_extract_failed", exc_info=True)
             return ""
         return _parse_extract_pages(data).get(title, "")
 
