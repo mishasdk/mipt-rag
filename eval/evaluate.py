@@ -4,6 +4,7 @@ from http.client import HTTPException
 from pathlib import Path
 from time import perf_counter  # Измеряем длительность монотонным таймером.
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit  # Проверяем схему и адрес перед прогоном.
 from urllib.request import Request, urlopen  # Отправляем POST без зависимостей.
 
@@ -15,7 +16,9 @@ EvaluationSummary = dict[str, int | float | None | dict[str, int]]
 
 # Константы
 RETRIEVED_LIMIT = 5
-ASK_TIMEOUT_SECONDS = 30  # Ограничиваем ожидание одного ответа.
+ASK_TIMEOUT_SECONDS = 60  # Жесткий таймаут приемки.
+ASK_MODES = ("local_only", "local_plus_external")
+EXTERNAL_STATUSES = {"ok", "disabled", "unavailable", "timeout", "error"}
 
 
 # JSON по ID, чтобы подготовить записи для соединения.
@@ -80,7 +83,7 @@ def evaluate(gold: RecordsById, responses: RecordsById) -> EvaluationRows:
     rows = []
     for row_id, question in gold.items():
         response = responses.get(row_id)
-        expected = set(question["expected_doc_ids"])
+        expected = set(question.get("expected_doc_ids") or [])
         status = "missing"
         retrieved = []
         if response is not None:
@@ -91,13 +94,13 @@ def evaluate(gold: RecordsById, responses: RecordsById) -> EvaluationRows:
             if item["source_type"] == "local":
                 found.add(item["doc_id"])
         count = len(expected & found)
-        eligible = question["mode"] == "local_only" and bool(expected)
+        eligible = question.get("mode", "local_only") == "local_only" and bool(expected)
         measured = eligible and response is not None
         rows.append({
             "id": row_id,
             "question": question["question"],
-            "reference_answer": question["reference_answer"],
-            "expected_status": question["expected_status"],
+            "reference_answer": question.get("reference_answer"),
+            "expected_status": question.get("expected_status"),
             "status": status,
             "answer": response["answer"] if response else None,
             "retrieved": retrieved,
@@ -131,7 +134,8 @@ def summarize(rows: EvaluationRows) -> EvaluationSummary:
         status = row["status"]
         statuses[status] = statuses.get(status, 0) + 1
     refusals = [row for row in rows if row["status"] == "insufficient_evidence"]
-    correct = sum(row["status"] == row["expected_status"] for row in refusals)
+    scored_refusals = [row for row in refusals if row["expected_status"] is not None]
+    correct = sum(row["expected_status"] == "insufficient_evidence" for row in scored_refusals)
 
     # Метрики вместе с объемом проверенной выборки.
     return {
@@ -142,65 +146,83 @@ def summarize(rows: EvaluationRows) -> EvaluationSummary:
         "eligible": len(eligible),  # Полный размер среза.
         "statuses": statuses,  # Технические ошибки и пропуски.
         "correct_refusals": correct,  # Ожидаемые отказы.
-        "incorrect_refusals": len(refusals) - correct,  # Лишние.
+        "incorrect_refusals": len(scored_refusals) - correct,
+        "unscored_refusals": len(refusals) - len(scored_refusals),
     } 
 
 
-# Отправляем вопрос в /ask и измеряем время, чтобы получить запись прогона.
-def request_ask(ask_url: str, question: JsonRecord) -> JsonRecord:
-    """Отправляет один вопрос в /ask и измеряет задержку на стороне клиента.
+def validate_ask_response(body: bytes) -> JsonRecord:
+    """Проверяет поля, необходимые для записи и оценки ответа по контракту."""
+    record = json.loads(body)
+    required = {"status", "answer", "sources", "retrieved", "external_source"}
+    if not isinstance(record, dict) or not required.issubset(record):
+        raise ValueError("В ответе /ask отсутствуют обязательные поля")
 
-    Args:
-        ask_url: Полный адрес HTTP-ручки /ask.
-        question: Запись из gold с идентификатором, текстом и режимом поиска.
+    if (
+        record["status"] not in ("answered", "insufficient_evidence", "error")
+        or not isinstance(record["answer"], str)
+        or not isinstance(record["sources"], list)
+        or not isinstance(record["retrieved"], list)
+    ):
+        raise ValueError("Некорректный формат ответа /ask")
+    if record["status"] == "answered" and not record["sources"]:
+        raise ValueError("В ответе со статусом answered нужны источники")
 
-    Returns:
-        Ответ сервера или запись о техническом сбое. В обоих случаях
-        запись содержит `id` из gold и измеренную задержку `latency_ms`.
+    external = record["external_source"]
+    if (
+        not isinstance(external, dict)
+        or not isinstance(external.get("used"), bool)
+        or not isinstance(external.get("status"), str)
+        or external["status"] not in EXTERNAL_STATUSES
+    ):
+        raise ValueError("Некорректный формат external_source в ответе /ask")
 
-    Raises:
-        KeyError: В записи отсутствует `id`, `question` или `mode`.
-        ValueError: Адрес непригоден для создания объекта HTTP-запроса.
-    """
-    # Собираем только поля запроса, предусмотренные контрактом.
+    for item in record["retrieved"]:
+        if not isinstance(item, dict) or item.get("source_type") not in ("local", "external"):
+            raise ValueError("Некорректный source_type в элементе retrieved")
+        if item["source_type"] == "local" and not isinstance(item.get("doc_id"), str):
+            raise ValueError("В локальном элементе retrieved нужен строковый doc_id")
+    return record
+
+
+def request_ask(
+    ask_url: str, question: JsonRecord, *, include_http_status: bool = False,
+) -> JsonRecord:
+    """Отправляет вопрос в /ask и возвращает запись прогона с задержкой."""
     payload = {
-        "question": question["question"],  # Исходный текст из gold.
-        "mode": question["mode"],  # Режим поиска 
-        "top_k": RETRIEVED_LIMIT, 
-    } 
-
-    # Собираем HTTP-запрос для одного вопроса
+        "question": question["question"],
+        "mode": question.get("mode", "local_only"),
+        "top_k": RETRIEVED_LIMIT,
+    }
     request = Request(
-        ask_url, 
+        ask_url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
-    ) 
+    )
+
     started = perf_counter()
+    http_status = None
+    client_timeout = False
     try:
-        # Закрываем соединение после чтения, включая случай ошибки.
-        with urlopen(request, timeout=ASK_TIMEOUT_SECONDS) as response:
-            body = response.read()
-        record = json.loads(body) 
-        # Перечисляем поля, которые сервер обязан вернуть по контракту.
-        required = {"status", "answer", "sources", "retrieved", "external_source"}
-        
-        if not isinstance(record, dict) or not required.issubset(record):
-            raise ValueError("В ответе /ask отсутствуют обязательные поля")
-
-        if (
-            not isinstance(record["status"], str)
-            or not isinstance(record["retrieved"], list)
-        ):  
-            raise ValueError("Некорректный тип status или retrieved в ответе /ask")
-        for item in record["retrieved"][:RETRIEVED_LIMIT]:  # Проверяем позиции для @5.
-            if not isinstance(item, dict) or not isinstance(item.get("source_type"), str):
-                raise ValueError("В элементе retrieved нужен строковый source_type")
-            if item["source_type"] == "local" and not isinstance(item.get("doc_id"), str):
-                raise ValueError("В локальном элементе retrieved нужен строковый doc_id")
-
-    # Сеть, HTTP или формат ответа.
-    except (OSError, HTTPException, ValueError) as error:  
+        try:
+            with urlopen(request, timeout=ASK_TIMEOUT_SECONDS) as response:
+                http_status = response.status
+                body = response.read()
+        except HTTPError as error:
+            http_status = error.code
+            with error:
+                if error.code not in (500, 503):
+                    raise
+                record = validate_ask_response(error.read())
+                if record["status"] != "error":
+                    raise
+        else:
+            record = validate_ask_response(body)
+    except (OSError, HTTPException, ValueError) as error:
+        cause = error.reason if isinstance(error, URLError) else error
+        client_timeout = isinstance(cause, TimeoutError)
+        detail = f"timeout: {cause}" if client_timeout else str(error)
         record = {
             "status": "error",
             "answer": "",
@@ -208,17 +230,21 @@ def request_ask(ask_url: str, question: JsonRecord) -> JsonRecord:
             "retrieved": [],
             "external_source": {
                 "used": False,
-                "status": (
-                    "disabled"
-                    if question["mode"] == "local_only"
-                    else "unavailable"
-                ),
+                "status": "disabled" if payload["mode"] == "local_only" else "unavailable",
             },
-            "error": str(error),
+            "error_message": detail,
         }
-        
-    elapsed_ms = round((perf_counter() - started) * 1000, 3)  # Секунды в мс.
-    return {**record, "id": question["id"], "latency_ms": elapsed_ms}
+
+    elapsed_ms = round((perf_counter() - started) * 1000, 3)
+    if include_http_status:
+        record["http_status"] = http_status
+        record["client_timeout"] = client_timeout
+    return {
+        **record,
+        "id": question["id"],
+        "question": payload["question"],
+        "latency_ms": elapsed_ms,
+    }
 
 
 # Записываем результаты в порядке gold, чтобы затем пересчитать оценку из JSONL.
@@ -247,24 +273,64 @@ def run_http(gold: RecordsById, ask_url: str, output: Path) -> None:
             stream.flush()
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Оценка прогона RAG")
-    parser.add_argument("gold", type=Path)
-    parser.add_argument("responses", type=Path, help="JSONL ответов")
-    parser.add_argument("--ask-url", help="Адрес /ask. Создает новый JSONL")
-    args = parser.parse_args() 
+    parser = argparse.ArgumentParser(
+        description="Оценка прогона RAG",
+        epilog="Для сравнения методов укажите два адреса /ask. Каждый сервис "
+               "должен быть заранее настроен на свой метод поиска.",
+    )
+    parser.add_argument("gold", type=Path, help="JSONL вопросов, эталонные поля необязательны")
+    parser.add_argument(
+        "responses", type=Path,
+        help="Файл JSONL ответов или каталог для bm25.jsonl и rag.jsonl",
+    )
+    parser.add_argument("--ask-url", help="Адрес /ask для одиночного прогона")
+    parser.add_argument("--bm25-ask-url", help="Адрес /ask сервиса с BM25")
+    parser.add_argument("--rag-ask-url", help="Адрес /ask сервиса с гибридным поиском")
+    args = parser.parse_args()
+
+    dual_run = args.bm25_ask_url is not None or args.rag_ask_url is not None
+    if dual_run and (args.ask_url or not args.bm25_ask_url or not args.rag_ask_url):
+        parser.error("Укажите либо --ask-url, либо пару --bm25-ask-url и --rag-ask-url")
+
+    if dual_run and args.bm25_ask_url == args.rag_ask_url:
+        parser.error("Адреса /ask для BM25 и гибридного поиска должны различаться")
 
     gold = load_jsonl(args.gold)
-    if args.ask_url is not None:
-        url = urlsplit(args.ask_url)
-        
-        if url.scheme not in {"http", "https"} or not url.hostname:
-            parser.error("--ask-url должен быть полным адресом HTTP или HTTPS")
-        run_http(gold, args.ask_url, args.responses)
+    destinations = {}
+    if dual_run:
+        destinations = {
+            "bm25": (args.bm25_ask_url, args.responses / "bm25.jsonl"),
+            "rag": (args.rag_ask_url, args.responses / "rag.jsonl"),
+        }
+    elif args.ask_url:
+        destinations = {"single": (args.ask_url, args.responses)}
 
-    # Общий расчет метрик.
-    rows = evaluate(gold, load_jsonl(args.responses))  
-    print(json.dumps(summarize(rows), ensure_ascii=False, indent=2))
+    if destinations:
+        # Проверяем весь вход и пути до первого HTTP-запроса.
+        for question in gold.values():
+            message = question.get("question")
+            if not isinstance(message, str) or not message.strip():
+                parser.error(f'{question["id"]}: нужен непустой question')
+            if question.get("mode", "local_only") not in ASK_MODES:
+                parser.error(f'{question["id"]}: неизвестный mode')
+        for endpoint, output in destinations.values():
+            url = urlsplit(endpoint)
+            if url.scheme not in {"http", "https"} or not url.hostname:
+                parser.error(f"Ожидался полный адрес /ask: {endpoint}")
+            if output.exists():
+                parser.error(f"Выходной файл уже существует: {output}")
+        if dual_run:
+            args.responses.mkdir(parents=True, exist_ok=True)
+
+        summaries = {}
+        for method, (endpoint, output) in destinations.items():
+            run_http(gold, endpoint, output)
+            summaries[method] = summarize(evaluate(gold, load_jsonl(output)))
+        summary = summaries if dual_run else summaries["single"]
+    else:
+        summary = summarize(evaluate(gold, load_jsonl(args.responses)))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
-    main() 
+    main()
