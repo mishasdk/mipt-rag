@@ -94,6 +94,9 @@ export const api = {
   async createCorpus(name: string): Promise<Corpus> {
     return (await request('/corpora', jsonPost({ name }))).json();
   },
+  async deleteCorpus(corpusId: string) {
+    await request(`/corpora/${encodeURIComponent(corpusId)}`, { method: 'DELETE' });
+  },
   async documents(
     corpusId: string,
     signal: AbortSignal,

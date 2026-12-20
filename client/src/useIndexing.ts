@@ -16,16 +16,16 @@ export function useIndexing(corpusId?: string) {
   const uploading = job?.uploading;
 
   // Запрос загрузки живёт независимо от окна «Корпусы» и выбранного корпуса.
-  async function upload(file: File, kind: UploadKind) {
-    if (!corpusId || uploading || job?.progress) return;
+  async function upload(file: File, kind: UploadKind, targetId = corpusId) {
+    if (!targetId || jobs[targetId]?.uploading || jobs[targetId]?.progress) return;
     const update = (next: Job) =>
-      setJobs((current) => ({ ...current, [corpusId]: next }));
+      setJobs((current) => ({ ...current, [targetId]: next }));
     update({ uploading: kind });
     try {
       if (kind === 'archive') {
-        update({ report: await api.uploadArchive(corpusId, file) });
+        update({ report: await api.uploadArchive(targetId, file) });
       } else {
-        await api.upload(corpusId, file);
+        await api.upload(targetId, file);
         update({});
       }
     } catch (error) {

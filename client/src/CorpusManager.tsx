@@ -201,6 +201,7 @@ interface Props {
   refresh: () => void;
   onSelect: (id: string) => void;
   onCreated: (corpus: Corpus) => void;
+  onDeleted: (id: string) => void;
   onClose: () => void;
 }
 
@@ -213,12 +214,15 @@ export function CorpusManager({
   refresh,
   onSelect,
   onCreated,
+  onDeleted,
   onClose,
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [createError, setCreateError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const canDelete = active && !busy && !loading && !indexing.label;
 
   useEffect(() => {
     const el = dialog.current!;
@@ -226,17 +230,41 @@ export function CorpusManager({
     return () => el.close();
   }, []);
 
-  async function create() {
-    if (!name.trim() || busy) return;
+  async function create(archive?: File) {
+    if (busy || loading) return;
+    const corpusName = archive ? archive.name.replace(/\.zip$/i, '').trim() : name.trim();
+    if (archive && (!/\.zip$/i.test(archive.name) || !corpusName)) {
+      setCreateError('Выберите ZIP-архив с непустым именем.');
+      return;
+    }
+    if (!corpusName) return;
     setBusy(true);
     setCreateError('');
     try {
-      const corpus = await api.createCorpus(name.trim());
+      const corpus = await api.createCorpus(corpusName);
+      setDeleteError('');
       onCreated(corpus);
+      if (archive) void indexing.upload(archive, 'archive', corpus.id);
       setName('');
       refresh();
     } catch (e) {
       setCreateError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteCorpus() {
+    if (!canDelete) return;
+    const prompt = `Удалить корпус «${active.name}» и все его документы? Это действие нельзя отменить.`;
+    if (!window.confirm(prompt)) return;
+    setBusy(true);
+    setDeleteError('');
+    try {
+      await api.deleteCorpus(active.id);
+      onDeleted(active.id);
+    } catch (e) {
+      setDeleteError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -284,6 +312,20 @@ export function CorpusManager({
           >
             Создать
           </button>
+          <label className="file-picker btn-secondary">
+            Создать из ZIP
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              aria-label="Создать из ZIP"
+              disabled={busy || loading}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void create(file);
+              }}
+            />
+          </label>
         </div>
         {createError && (
           <p
@@ -301,7 +343,10 @@ export function CorpusManager({
           id="active-corpus"
           value={active?.id ?? ''}
           disabled={busy || loading || !corpora.length}
-          onChange={(e) => onSelect(e.target.value)}
+          onChange={(e) => {
+            setDeleteError('');
+            onSelect(e.target.value);
+          }}
         >
           {!corpora.length && (
             <option value="">{loading ? 'Загрузка…' : 'Нет корпусов'}</option>
@@ -322,14 +367,21 @@ export function CorpusManager({
         >
           Обновить
         </button>
+        <button
+          className="btn-secondary btn-danger"
+          disabled={!canDelete}
+          onClick={deleteCorpus}
+        >
+          Удалить корпус
+        </button>
       </div>
 
-      {error && (
+      {(error || deleteError) && (
         <p
           className="error"
           role="alert"
         >
-          {error}
+          {error || deleteError}
         </p>
       )}
 
