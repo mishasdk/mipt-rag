@@ -53,6 +53,12 @@ export async function createDemoApi() {
     next();
   });
 
+  router.delete('/corpora/:corpusId', (req, res) => {
+    corpora.delete(req.params.corpusId);
+    documents.delete(req.params.corpusId);
+    res.status(204).end();
+  });
+
   router.get(documentsPath, (req, res) => {
     const items = [...res.locals.files.values()];
     res.json(items.map((item) => item.metadata));

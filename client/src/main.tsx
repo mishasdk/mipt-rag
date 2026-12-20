@@ -28,6 +28,11 @@ function App() {
     select(corpus.id);
   }
 
+  function removeDeleted(id: string) {
+    corpora.setItems((items) => items.filter((corpus) => corpus.id !== id));
+    select('');
+  }
+
   return (
     <main className="chat">
       <header className="chat-header">
@@ -64,6 +69,7 @@ function App() {
           indexing={indexing}
           onSelect={select}
           onCreated={selectCreated}
+          onDeleted={removeDeleted}
           loading={corpora.loading}
           error={corpora.error}
           refresh={corpora.refresh}
